@@ -5,6 +5,9 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+#include "strata/kernels/ftq_bridge.hpp"
+#endif
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -6112,7 +6115,12 @@ bool iq_old_kernels() { return g_old_kernels; }
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
 // BF16 and Q6_K: embedding only (dq_dispatch has them; no expert or prompt-path kernels take them)
-bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30 || t == 14; }
+bool embed_type_supported(int t) noexcept {
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+    if (t == strata::kernels::kGgmlTypeFtq) return true;
+#endif
+    return is_iq(t) || t == 30 || t == 14;
+}
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
@@ -6292,6 +6300,15 @@ __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, siz
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
     if (n_tok <= 0) return;
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+    if (t == strata::kernels::kGgmlTypeFtq) {
+        if (!strata::kernels::ftq_cuda_embed_rows(table, tokens, n_tok, n_embd, out, stream)) {
+            std::fprintf(stderr, "iq_embed_rows: ftq_cuda_embed_rows failed\n");
+            std::abort();
+        }
+        return;
+    }
+#endif
     if (n_embd % 256 != 0 || !embed_type_supported(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
     embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) n_tok), 32, 0, (cudaStream_t) stream>>>(
         t, (const uint8_t*) table, row_bytes, tokens, n_embd, out);
@@ -6380,6 +6397,11 @@ const float* hadamard_device_signs(const float* host, int width) {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+    if (gu_type == strata::kernels::kGgmlTypeFtq && d_type == strata::kernels::kGgmlTypeFtq) {
+        return n_embd > 0 && n_ff > 0 && (n_embd % 256) == 0 && (n_ff % 64) == 0;
+    }
+#endif
 #if defined(STRATA_HAVE_Q4S)
     if (gu_type == strata::core::kNativeTypeQ4s && d_type == strata::core::kNativeTypeQ4s) {
         return n_embd > 0 && n_ff > 0 && (n_embd % 256) == 0 && (n_ff % 128) == 0;
@@ -6397,6 +6419,11 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_type = d_type;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+    if (gu_type == strata::kernels::kGgmlTypeFtq && d_type == strata::kernels::kGgmlTypeFtq) {
+        return L;
+    }
+#endif
 #if defined(STRATA_HAVE_Q4S)
     if (gu_type == strata::core::kNativeTypeQ4s && d_type == strata::core::kNativeTypeQ4s) {
         // Per-expert mixed-code S_K blobs (.strata): layout and byte sizes live in Q4sBlobHeader + ExpertLayout.

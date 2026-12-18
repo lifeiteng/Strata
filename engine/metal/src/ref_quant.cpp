@@ -27,6 +27,7 @@ const char* type_name(int t) {
         case IQ4_XS: return "IQ4_XS"; case NVFP4: return "NVFP4"; case Q2_0: return "Q2_0"; case IQ1_S: return "IQ1_S"; case IQ1_M: return "IQ1_M";
         case TQ2_T: return "TQ2_T"; case TQK6: return "TQK6"; case TQK7: return "TQK7";
         case TQP5: return "TQP5"; case TQP6: return "TQP6"; case TQP7: return "TQP7";
+        case FTQ: return "FTQ";
     }
     return "?";
 }
@@ -37,6 +38,7 @@ int block_elems(int t) {
         case Q4_0: case Q5_0: case Q5_1: case Q8_0: case IQ4_NL: return 32;
         case Q2_0: case NVFP4: return 64;
         case TQ2_T: case TQK6: case TQK7: case TQP5: case TQP6: case TQP7: return 128;
+        case FTQ: return 0;
         default: return 256;
     }
 }
@@ -50,6 +52,7 @@ int block_bytes(int t) {
         case IQ3_S: return 110; case IQ4_XS: return 136; case IQ1_S: return 50; case IQ1_M: return 56;
         case TQ2_T: return 34; case TQK6: return 26; case TQK7: return 30;
         case TQP5: return 42; case TQP6: return 50; case TQP7: return 58;
+        case FTQ: return 0;
     }
     std::fprintf(stderr, "ref: unknown type %d\n", t);
     std::exit(2);

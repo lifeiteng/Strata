@@ -181,6 +181,12 @@ Context::Context() : impl_(new Impl) {
 // ~Context is defined after the GPU filler, which it has to stop first (see set_seg_fill).
 
 std::string Context::device_name() const { return [[impl_->dev name] UTF8String]; }
+#ifdef STRATA_HAVE_FTQ
+void* Context::raw_device() const { return (__bridge void*)impl_->dev; }
+void* Context::resolve_buffer(const Buffer& b, size_t off, size_t& out_off) {
+    return (__bridge void*)BO(b, off, out_off);
+}
+#endif
 bool Context::has_family_apple(int n) const {
     return [impl_->dev supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + (n - 1))];
 }
@@ -542,6 +548,10 @@ void Context::free(Buffer& b) {
 }
 
 static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
+    if (!d.p) {
+        std::fprintf(stderr, "mtl: dispatch has null pipeline\n");
+        std::abort();
+    }
     require_fit(d, "dispatch");
     [enc setComputePipelineState:P(d.p)];
     for (size_t i = 0; i < d.args.size(); ++i) {
@@ -564,16 +574,42 @@ static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
             threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
 }
 
+static id<MTLCommandBuffer> make_command_buffer(id<MTLCommandQueue> q, const Dispatch* ds, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (ds[i].custom_encode) return [q commandBuffer];
+    }
+    return [q commandBufferWithUnretainedReferences];
+}
+
+static void encode_dispatch_range(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc,
+                                  const Dispatch* ds, size_t first, size_t end,
+                                  bool force_barriers, size_t* next_idx = nullptr) {
+    const bool is_concurrent = (enc.dispatchType == MTLDispatchTypeConcurrent);
+    bool need_barrier_after = false;
+    for (size_t i = first; i < end; ++i) {
+        const bool need_pre =
+            is_concurrent && (i > first) && (force_barriers || ds[i].barrier || need_barrier_after || ds[i].custom_encode);
+        if (need_pre) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        need_barrier_after = false;
+        if (ds[i].custom_encode) {
+            ds[i].custom_encode((__bridge void*)cb, (__bridge void*)enc, is_concurrent);
+            need_barrier_after = true;
+        } else {
+            encode(enc, ds[i]);
+        }
+        if (next_idx) *next_idx = i + 1;
+    }
+}
+
 double Context::run(const std::vector<Dispatch>& ds, int reps, bool concurrent, bool barrier_between) {
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = make_command_buffer(impl_->q, ds.data(), ds.size());
         id<MTLComputeCommandEncoder> enc =
             [cb computeCommandEncoderWithDispatchType:concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
-        for (int r = 0; r < reps; ++r)
-            for (const auto& d : ds) {
-                encode(enc, d);
-                if (barrier_between) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            }
+        for (int r = 0; r < reps; ++r) {
+            if (r > 0 && concurrent && barrier_between) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            encode_dispatch_range(cb, enc, ds.data(), 0, ds.size(), barrier_between);
+        }
         [enc endEncoding];
         [cb commit];
         impl_->touch();
@@ -649,13 +685,10 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     static const bool spin = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
     impl_->commit_residency_if_dirty();
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = make_command_buffer(impl_->q, ds.data(), ds.size());
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         const size_t nd = std::min(count, ds.size());
-        for (size_t i = 0; i < nd; ++i) {
-            if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            encode(enc, ds[i]);
-        }
+        encode_dispatch_range(cb, enc, ds.data(), 0, nd, false);
         [enc endEncoding];
         [cb commit];
         impl_->touch();
@@ -677,12 +710,9 @@ void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
     seg_tm_.n_dis_plain += ds.size();
     @autoreleasepool {
         if (impl_->q2 == nil) impl_->q2 = [impl_->dev newCommandQueue];
-        id<MTLCommandBuffer> cb = [impl_->q2 commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = make_command_buffer(impl_->q2, ds.data(), ds.size());
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        for (size_t i = 0; i < ds.size(); ++i) {
-            if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            encode(enc, ds[i]);
-        }
+        encode_dispatch_range(cb, enc, ds.data(), 0, ds.size(), false);
         [enc endEncoding];
         [cb commit];
         impl_->touch();
@@ -966,7 +996,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
         if (impl_->ev == nil) impl_->ev = [impl_->dev newSharedEvent];
         id<MTLSharedEvent> ev = impl_->ev;
         const uint64_t base = impl_->ev_v;
-        id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = make_command_buffer(impl_->q, ds.data(), ds.size());
         const double t_enc0 = now_s();
         size_t i = 0;
         auto encoder = [&](size_t end) {
@@ -974,11 +1004,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
             // is) gets no encoder at all
             if (i == end && !waits.empty()) return;
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            const size_t first = i;
-            for (; i < end; ++i) {
-                if (i > first && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                encode(enc, ds[i]);
-            }
+            encode_dispatch_range(cb, enc, ds.data(), i, end, false, &i);
             [enc endEncoding];
             ++seg_tm_.n_enc;
         };
@@ -1075,13 +1101,17 @@ double Context::run_wall(const std::vector<Dispatch>& ds, int reps, double* gpu_
     const double t0 = now_s();
     for (int r = 0; r < reps; ++r) {
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+            id<MTLCommandBuffer> cb = make_command_buffer(impl_->q, ds.data(), ds.size());
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            for (const auto& d : ds) encode(enc, d);
+            encode_dispatch_range(cb, enc, ds.data(), 0, ds.size(), false);
             [enc endEncoding];
             [cb commit];
             impl_->touch();
             [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "mtl: wall command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+                std::exit(5);
+            }
             gpu += cb.GPUEndTime - cb.GPUStartTime;
         }
     }
@@ -1109,6 +1139,14 @@ double Context::run_icb(const std::vector<Dispatch>& ds, int reps, bool barrier_
         NSMutableSet* used = [NSMutableSet new];
         for (size_t i = 0; i < ds.size(); ++i) {
             const Dispatch& d = ds[i];
+            if (d.custom_encode) {
+                std::fprintf(stderr, "mtl: run_icb does not support custom_encode dispatches\n");
+                std::abort();
+            }
+            if (!d.p) {
+                std::fprintf(stderr, "mtl: run_icb dispatch has null pipeline\n");
+                std::abort();
+            }
             require_fit(d, "indirect-command dispatch");
             id<MTLIndirectComputeCommand> c = [icb indirectComputeCommandAtIndex:i];
             [c setComputePipelineState:P(d.p)];

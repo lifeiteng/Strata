@@ -432,6 +432,15 @@ macro(strata_cpu_native_experts)
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
+  if(STRATA_ENABLE_FTQ)
+    target_sources(strata_kernels_cpu PRIVATE src/kernels/ftq_bridge.cpp)
+    strata_link_ftq(strata_kernels_cpu CPU)
+    if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/ftq_bridge_slice_test.cpp")
+      add_executable(ftq_bridge_slice_test tests/kernels/ftq_bridge_slice_test.cpp)
+      target_link_libraries(ftq_bridge_slice_test PRIVATE strata_kernels_cpu)
+      add_test(NAME ftq_bridge_slice_test COMMAND ftq_bridge_slice_test)
+    endif()
+  endif()
   if(STRATA_HAVE_Q4S_BUILD)
     # the Q4S (.strata) expert rows (q4s_cpu.cpp: baseline ISA, the CPU check and the NEON / scalar tiers; q4s_avx2.cpp: AVX2 + FMA + F16C;
     # the AVX-512 tier is q4lite's q4_moe_cpu_rdna23_avx512.cpp, above).  Contraction off on all of them: every multiply-add is the one

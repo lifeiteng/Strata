@@ -410,6 +410,11 @@ private:
 #if defined(STRATA_HAVE_Q4S)
     bool q4s_experts_ = false;
 #endif
+#if defined(STRATA_HAVE_FTQ_CUDA)
+    bool ftq_experts_ = false;
+    uint8_t ftq_gu_hdr64_[64]{};
+    uint8_t ftq_d_hdr64_[64]{};
+#endif
     strata::kernels::NativeExpertLayout expert_layout_{};
     uint64_t expert_blob_bytes_ = 0;
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents

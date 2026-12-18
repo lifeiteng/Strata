@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,6 +65,7 @@ struct Dispatch {
     const Buffer* indirect = nullptr; // grid from a GPU buffer (3 x uint32 threadgroup counts) at ind_off
     size_t ind_off = 0;
     bool barrier = true;              // run_graph: a buffer memory barrier before this dispatch
+    std::function<void(void* cb, void* enc, bool concurrent)> custom_encode;
 };
 
 // Zero-heap-allocation flat dispatch representation (opt-in fast path, avoids per-step std::vector mallocs).
@@ -122,6 +124,9 @@ struct FlatDispatch {
 // STRATA_METAL_MAX_THREADS_CAP=N lowers every pipeline's reported limit to N (a test hook: it proves this check).
 void require_fit(const Pipeline& p, uint32_t threads, const char* where);
 inline void require_fit(const Dispatch& d, const char* where = "dispatch") {
+#ifdef STRATA_HAVE_FTQ
+    if (d.custom_encode) return;
+#endif
     require_fit(*d.p, d.tg[0] * d.tg[1] * d.tg[2], where);
 }
 
@@ -133,6 +138,10 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     std::string device_name() const;
+#ifdef STRATA_HAVE_FTQ
+    void* raw_device() const;
+    static void* resolve_buffer(const Buffer& b, size_t off, size_t& out_off);
+#endif
     bool has_family_apple(int n) const;          // MTLGPUFamilyApple<n>
     bool supports_metal4() const;
     int gpu_core_count() const;                  // Apple Silicon GPU core count via IORegistry (0 if unknown)

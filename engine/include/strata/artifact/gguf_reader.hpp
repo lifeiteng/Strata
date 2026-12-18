@@ -133,9 +133,83 @@ inline const char* gguf_type_name(uint32_t t) {
         return "TQP6";
     case 149:
         return "TQP7";
+    case 202:
+        return "FTQ";
     default:
         return "?";
     }
+}
+
+inline constexpr uint32_t kGgmlTypeFtq = 202u;
+
+// Compute the exact serialized byte length of a single self-contained FTQ1 blob from its 64-byte header,
+// or 0 if truncated/invalid.
+inline uint64_t ftq_blob_span_bytes(const uint8_t* p, uint64_t avail) {
+    if (!p || avail < 64u) return 0;
+    auto rd16 = [](const uint8_t* b) -> uint16_t { return (uint16_t)b[0] | ((uint16_t)b[1] << 8); };
+    auto rd32 = [](const uint8_t* b) -> uint32_t {
+        return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    };
+    auto rd64 = [&rd32](const uint8_t* b) -> uint64_t {
+        return (uint64_t)rd32(b) | ((uint64_t)rd32(b + 4) << 32);
+    };
+    auto adv16 = [&](uint64_t& off, uint64_t len) -> bool {
+        if (off > avail || len > avail - off) return false;
+        const uint64_t end = off + len;
+        if (end > (std::numeric_limits<uint64_t>::max)() - 15ull) return false;
+        const uint64_t aligned = (end + 15ull) & ~15ull;
+        if (aligned > avail) return false;
+        off = aligned;
+        return true;
+    };
+    if (rd32(p + 0) != 0x31515446u) return 0;   // "FTQ1"
+    if (rd32(p + 4) != 1u) return 0;            // format version 1
+    if (rd32(p + 8) != 32u || rd32(p + 12) != 1u) return 0;
+    const uint32_t rows = rd32(p + 16);
+    const uint32_t cols = rd32(p + 20);
+    const uint32_t flags = rd32(p + 24);
+    const uint16_t rate_q3 = rd16(p + 28);
+    const uint8_t lut_kind = p[30];
+    const uint8_t scale_kind = p[31];
+    const uint64_t payload_bytes = rd64(p + 40);
+    const uint64_t scales_bytes = rd64(p + 48);
+    const uint32_t has_lut_raw = rd32(p + 60);
+    if (rows == 0 || cols == 0 || (!(flags & 4u) && (rate_q3 < 8u || rate_q3 > 64u)) ||
+        lut_kind > 3u || scale_kind > 1u || (has_lut_raw & ~1u) != 0u || ((flags & 8u) != 0u) != (has_lut_raw != 0u))
+        return 0;
+    static constexpr uint64_t kLutSizes[4] = {2048u, 1024u, 4096u, 2048u};
+    const uint32_t row_mult = (flags & 16u) ? 1u : ((flags & 2u) ? 128u : 16u);
+    const uint32_t col_mult = (flags & (1u | 16u)) ? 128u : 16u;
+    const uint32_t pr = (rows + row_mult - 1u) / row_mult * row_mult;
+    const uint32_t pc = (cols + col_mult - 1u) / col_mult * col_mult;
+    uint64_t off = 64u;
+    if (!adv16(off, payload_bytes)) return 0;
+    if (!adv16(off, scales_bytes)) return 0;
+    if (has_lut_raw) {
+        if (!adv16(off, kLutSizes[lut_kind])) return 0;
+    }
+    if (flags & 1u) {   // FTQ_FLAG_ROT_IN_128
+        if (!adv16(off, pc / 8u)) return 0;
+    }
+    if (flags & 2u) {   // FTQ_FLAG_ROT_OUT_128
+        if (!adv16(off, pr / 8u)) return 0;
+    }
+    if (flags & 4u) {   // FTQ_FLAG_VAR_RATE
+        if (!adv16(off, (uint64_t)(pr / 16u) * 16u)) return 0;
+    }
+    return off;
+}
+
+// Walk `n_slices` sequential FTQ1 blobs (for 2D tensors n_slices == 1; for 3D expert tensors n_slices == shape[2]).
+inline uint64_t ftq_tensor_span_bytes(const uint8_t* p, uint64_t avail, uint64_t n_slices) {
+    if (!p || n_slices == 0) return 0;
+    uint64_t total = 0;
+    for (uint64_t s = 0; s < n_slices; ++s) {
+        const uint64_t b = ftq_blob_span_bytes(p + total, avail - total);
+        if (b == 0 || b > avail - total) return 0;
+        total += b;
+    }
+    return total;
 }
 
 // Block geometry: (elements per block, bytes per block). Q2_0 is 64/18 - proven from this artifact's
@@ -447,6 +521,8 @@ public:
     }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
+    inline uint64_t tensor_bytes(const TensorInfo& t) const;
+
     // On POSIX read into the owning pool without faulting the model mapping into RSS.
     bool pread_at(uint64_t offset, void* dst, std::size_t bytes) const {
         if (offset > size_ || bytes > size_ - offset) return false;
@@ -588,6 +664,15 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     return blocks * (uint64_t) bb;
 }
 
+inline uint64_t GgufFile::tensor_bytes(const TensorInfo& t) const {
+    if (t.type == kGgmlTypeFtq) {
+        if (t.offset > size_ - data_start_) return 0;
+        const uint64_t n_slices = (t.shape.size() >= 3) ? t.shape[2] : 1u;
+        return ftq_tensor_span_bytes(base_ + data_start_ + t.offset, (size_ - data_start_) - t.offset, n_slices);
+    }
+    return tensor_payload_bytes(t);
+}
+
 // The shards of one model (strata::gguf_split_paths), opened together; tensors are looked up across all of them.
 // From eddoursul/Strata 8029fa9, with the split-key validation of #255 (gopinath87607) made a property of the
 // model rather than of one loader: a split GGUF carries the model's metadata (general.architecture and the
@@ -639,9 +724,12 @@ public:
     /// Whether `t` (a tensor of shard `s`) has a known byte count that lies inside its file.
     bool in_bounds(const TensorInfo& t, size_t s) const {
         const GgufFile& g = *shards_[s];
-        const uint64_t bytes = tensor_payload_bytes(t);
+        const uint64_t bytes = g.tensor_bytes(t);
         const uint64_t payload = g.file_size() - g.data_start();
         return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
+    }
+    uint64_t tensor_bytes(const TensorInfo& t, size_t s) const {
+        return shards_[s]->tensor_bytes(t);
     }
 
 private:

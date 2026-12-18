@@ -24,6 +24,9 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+#include "strata/kernels/ftq_bridge.hpp"
+#endif
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #endif  // STRATA_RTX30_CUDA
@@ -4906,6 +4909,9 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+    if (ggml_type == strata::kernels::kGgmlTypeFtq) return true;
+#endif
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
@@ -4913,6 +4919,12 @@ bool native_mmvq_supported(int ggml_type) noexcept {
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+    if (ggml_type == strata::kernels::kGgmlTypeFtq) {
+        if (n_in <= 0 || n_out <= 0) throw std::invalid_argument("native MMVQ requires n_in, n_out > 0");
+        return 0;
+    }
+#endif
     int block_elems, block_bytes;
     switch (ggml_type) {
     case 2: block_elems = 32; block_bytes = 18; break;
@@ -4963,6 +4975,15 @@ static bool dense_i8_tc_q8_only_allow(int ggml_type, int n_out, int ncols) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+    if (ggml_type == strata::kernels::kGgmlTypeFtq) {
+        if (!strata::kernels::ftq_cuda_mmvq_from_q8_1(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+            std::fprintf(stderr, "strata: ftq_cuda_mmvq_from_q8_1 failed\n");
+            std::abort();
+        }
+        return;
+    }
+#endif
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.

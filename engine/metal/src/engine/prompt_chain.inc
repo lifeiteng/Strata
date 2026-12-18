@@ -187,6 +187,9 @@ bool Window::pc_setup(int C) {
     b.stok = alloc(4 * (size_t) b.maxrows); b.sw = F32(b.maxrows); b.pos = alloc(4 * MT * TOPK);
     b.XS = F16((size_t) b.maxrows * N * (b.sxhl ? 2 : 1)); b.HS = F16((size_t) b.maxrows * NFF * (b.sxhl ? 2 : 1)); b.YE = F32((size_t) b.maxrows * N);
     if (b.sxmm || b.sxsg) b.GU = F32((size_t) b.maxrows * NFF);
+#ifdef STRATA_HAVE_FTQ
+    b.ftq_h = (ftq_ && NFF > N) ? F32((size_t) b.maxrows * NFF) : b.YE;
+#endif
     b.yr = F32(MT * N); b.gsh = F32(MT * NFF); b.ush = F32(MT * NFF); b.hh = F16(MT * NFF); b.ys = F32(MT * N); b.sgv = F32(MT);
     b.WD = F16((size_t) (LR + HC) * HC * N); b.WU = F16((size_t) HC * N * LR);
     if (b.fused) {
@@ -219,7 +222,7 @@ void Window::pc_kprof(const std::vector<mtl::Dispatch>& ds, int nT, int64_t pos0
     static std::map<std::string, std::pair<double, int>> acc;
     double sum = 0;
     for (const auto& d : ds) {
-        std::string k = d.p->name;
+        std::string k = d.p ? d.p->name : "ftq_custom";
         if (k.rfind("gemm_f16", 0) == 0 || k.rfind("gemm_hc_up", 0) == 0) {
             for (const auto& a : d.args)
                 if (a.bytes.size() == sizeof(PcGemmArgs)) {
@@ -267,11 +270,23 @@ bool Window::pc_host_rows(const int64_t* tokens, int nT, int64_t pos0, const int
     out.pos0 = pos0;
     out.ok = true;
     const gguf::Tensor& te = T("token_embd.weight");
-    const size_t rb = ref::row_bytes(te.type, N);
     out.emb.resize((size_t) nT * N);
-    for (int t = 0; t < nT; ++t)
-        if (img_row(pos0 + t) == nullptr)
-            ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, out.emb.data() + (size_t) t * N, N);
+#ifdef STRATA_HAVE_FTQ
+    if (ftq_ && te.type == ref::FTQ) {
+        for (int t = 0; t < nT; ++t) {
+            if (img_row(pos0 + t) == nullptr) {
+                const int32_t tok = (int32_t) tokens[t];
+                if (!ftq_->embed_rows(&tok, 1, out.emb.data() + (size_t) t * N, out.err)) { out.ok = false; return false; }
+            }
+        }
+    } else
+#endif
+    {
+        const size_t rb = ref::row_bytes(te.type, N);
+        for (int t = 0; t < nT; ++t)
+            if (img_row(pos0 + t) == nullptr)
+                ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, out.emb.data() + (size_t) t * N, N);
+    }
     out.ms_emb = now_ms() - t0;
     if (ple_on_) {
         strata::core::SessionState& ss = *ss_;
@@ -347,6 +362,18 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     };
     auto dq = [&](const gguf::Tensor& t, const mtl::Buffer& out, size_t out_off = 0, uint32_t perm = 0) {
         const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
+#ifdef STRATA_HAVE_FTQ
+        if (t.type == ref::FTQ && q8off_.count(t.name)) {
+            PcDqArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ref::row_bytes(ref::Q8_0, n_in), perm};
+            D(P_(b.lib, "dq_f16_8"), {mtl::Arg::B(Q8_, q8off_.at(t.name)), mtl::Arg::B(out, out_off), mtl::Arg::V(a)},
+              (n_in / pc_unit_of(ref::Q8_0) + 63) / 64, n_out, 64);
+            return;
+        }
+        if (ftq_ && t.type == ref::FTQ) {
+            ftq_->push_decode_f16(ds, t, W_, out, out_off, true);
+            return;
+        }
+#endif
         PcDqArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ref::row_bytes(t.type, n_in), perm};
         D(P_(b.lib, "dq_f16_" + std::to_string(t.type)), {mtl::Arg::B(W_, t.offset), mtl::Arg::B(out, out_off), mtl::Arg::V(a)},
           (n_in / pc_unit_of(t.type) + 63) / 64, n_out, 64);
@@ -644,7 +671,14 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
               (uint32_t) ((N + 3) / 4), (uint32_t) nexp_, 128);
             D(P_(lsx_, "q4m_wsum"), {mtl::Arg::B(sxp_ye_), mtl::Arg::B(b.wts), mtl::Arg::B(b.yr), mtl::Arg::V(sa)}, (uint32_t) ((nT * N + 255) / 256), 1, 256);
             }
-        } else {
+        } else
+#ifdef STRATA_HAVE_FTQ
+        if (ftq_ && eg.type == ref::FTQ) {
+            ftq_->push_moe_routed(ds, l, eg, eu, ed, W_, false, b.ids, b.wts, b.mixed, 0,
+                                  (NFF > N) ? b.ftq_h : b.YE, b.yr, (uint32_t) nT);
+        } else
+#endif
+        {
         const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
         // this layer's tiles and the grid x each one is dispatched over, computed together (src/moe_tiles.h)
         const MoeTile gu2 = gu2_tile(eg.type), dn2 = dn2_tile(ed.type);

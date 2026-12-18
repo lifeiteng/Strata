@@ -16,6 +16,9 @@
 #include "strata/kernels/cpu/row_prefetch.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#if defined(STRATA_HAVE_FTQ)
+#include "strata/kernels/ftq_bridge.hpp"
+#endif
 
 // The weight types' dot products, the activation quantizers and the row geometry: the Strata quant layer (STRATA_OWN_CPU_QUANT, the default build, no
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
@@ -417,6 +420,32 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         return true;
     }
 #endif
+#if defined(STRATA_HAVE_FTQ)
+    if (gu_type == kNativeTypeFtq || d_type == kNativeTypeFtq) {
+        if (gu_type != kNativeTypeFtq || d_type != kNativeTypeFtq) {
+            err = "native experts: FTQ type 202 must be used for both gate/up and down";
+            return false;
+        }
+        if (n_embd <= 0 || n_ff <= 0) {
+            err = "native experts: FTQ geometry must be positive";
+            return false;
+        }
+        f = NativeFmt{};
+        f.gu_type = kNativeTypeFtq;
+        f.d_type = kNativeTypeFtq;
+        f.gu_act = kNativeTypeFtq;
+        f.d_act = kNativeTypeFtq;
+        f.n_embd = n_embd;
+        f.n_ff = n_ff;
+        f.act_bytes = (size_t) n_embd * sizeof(float);
+        f.h_bytes = (size_t) n_ff * sizeof(float);
+        if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+            err = "native experts: FTQ float activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
+#endif
     // The trellis types (Gyro, ggml types 144-146) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
@@ -595,6 +624,13 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         return;
     }
 #endif
+#if defined(STRATA_HAVE_FTQ)
+    if (f.gu_type == kNativeTypeFtq) {
+        if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+        std::memcpy(dst, x, (size_t) f.n_embd * sizeof(float));
+        return;
+    }
+#endif
     if (f.had_gu) {   // Hadamard-folded gate/up: quantize H (s * x), never x itself (hadamard.hpp)
         thread_local std::vector<float> tmp;
         tmp.assign(x, x + f.n_embd);
@@ -617,6 +653,13 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     if (f.d_type == strata::core::kNativeTypeQ4s) {
         if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
         q4s_rotate_act(h, static_cast<float*>(dst), f.n_ff);
+        return;
+    }
+#endif
+#if defined(STRATA_HAVE_FTQ)
+    if (f.d_type == kNativeTypeFtq) {
+        if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
+        std::memcpy(dst, h, (size_t) f.n_ff * sizeof(float));
         return;
     }
 #endif
@@ -664,6 +707,13 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         strata::core::Q4sBlobHeader hdr{};
         std::memcpy(&hdr, blob, sizeof hdr);
         q4s_gu_rows(f, hdr, blob + strata::core::kQ4sHeaderBytes, act, nt, ff, r0, r1);
+        return;
+    }
+#endif
+#if defined(STRATA_HAVE_FTQ)
+    if (f.gu_type == kNativeTypeFtq) {
+        strata::kernels::ftq_cpu_moe_gu(blob, f.bytes, f.up_off,
+                                        reinterpret_cast<const float* const*>(act), nt, ff, r0, r1);
         return;
     }
 #endif
@@ -911,6 +961,13 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         strata::core::Q4sBlobHeader hdr{};
         std::memcpy(&hdr, blob, sizeof hdr);
         q4s_down_rows(f, hdr, blob + strata::core::kQ4sHeaderBytes, hq, nt, out, r0, r1);
+        return;
+    }
+#endif
+#if defined(STRATA_HAVE_FTQ)
+    if (f.d_type == kNativeTypeFtq) {
+        strata::kernels::ftq_cpu_moe_down(blob, f.bytes, f.up_off, f.down_off,
+                                          reinterpret_cast<const float* const*>(hq), nt, out, r0, r1);
         return;
     }
 #endif

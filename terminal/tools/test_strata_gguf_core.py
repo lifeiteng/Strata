@@ -25,14 +25,15 @@ import strata_gguf_core as C  # noqa: E402
 # FORMAT-SPEC Part II section 11 (the numbers a file holds)
 SPEC_IDS = dict(F32=0, F16=1, Q4_0=2, Q4_1=3, Q5_0=6, Q5_1=7, Q8_0=8, Q8_1=9, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13, Q6_K=14, Q8_K=15, IQ2_XXS=16,
                 IQ2_XS=17, IQ3_XXS=18, IQ1_S=19, IQ4_NL=20, IQ3_S=21, IQ2_S=22, IQ4_XS=23, I8=24, I16=25, I32=26, I64=27, F64=28, IQ1_M=29, BF16=30,
-                TQ1_0=34, TQ2_0=35, MXFP4=39, NVFP4=40, Q1_0=41, Q2_0=42, PTQ1_0=143, TQ2_T=144, TQK6=145, TQK7=146, TQP5=147, TQP6=148, TQP7=149)
+                TQ1_0=34, TQ2_0=35, MXFP4=39, NVFP4=40, Q1_0=41, Q2_0=42, PTQ1_0=143, TQ2_T=144, TQK6=145, TQK7=146, TQP5=147, TQP6=148, TQP7=149, FTQ=202)
 SPEC_VALUE_TYPES = dict(UINT8=0, INT8=1, UINT16=2, INT16=3, UINT32=4, INT32=5, FLOAT32=6, BOOL=7, STRING=8, ARRAY=9, UINT64=10, INT64=11, FLOAT64=12)
 SPEC_SIZES = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "F64": (1, 8), "I8": (1, 1), "I16": (1, 2), "I32": (1, 4), "I64": (1, 8), "Q4_0": (32, 18),
               "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24), "Q8_0": (32, 34), "Q8_1": (32, 36), "Q2_K": (256, 84), "Q3_K": (256, 110),
               "Q4_K": (256, 144), "Q5_K": (256, 176), "Q6_K": (256, 210), "Q8_K": (256, 292), "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74),
               "IQ2_S": (256, 82), "IQ3_XXS": (256, 98), "IQ3_S": (256, 110), "IQ1_S": (256, 50), "IQ1_M": (256, 56), "IQ4_NL": (32, 18),
               "IQ4_XS": (256, 136), "TQ1_0": (256, 54), "TQ2_0": (256, 66), "MXFP4": (32, 17), "NVFP4": (64, 36), "Q1_0": (128, 18), "Q2_0": (64, 18),
-              "PTQ1_0": (128, 28), "TQ2_T": (128, 34), "TQK6": (128, 26), "TQK7": (128, 30), "TQP5": (128, 42), "TQP6": (128, 50), "TQP7": (128, 58)}
+              "PTQ1_0": (128, 28), "TQ2_T": (128, 34), "TQK6": (128, 26), "TQK7": (128, 30), "TQP5": (128, 42), "TQP6": (128, 50), "TQP7": (128, 58),
+              "FTQ": (1, 1)}
 
 
 def outcome(fn, *a, **k):
@@ -45,7 +46,11 @@ def outcome(fn, *a, **k):
 class Tables(unittest.TestCase):
     def test_quantization_type_ids_are_the_spec(self):
         self.assertEqual({m.name: m.value for m in C.GGMLQuantizationType}, SPEC_IDS)
-        self.assertEqual(len(C.GGMLQuantizationType), 42)
+        self.assertEqual(len(C.GGMLQuantizationType), 43)
+        with self.assertRaises(ValueError):
+            C.quant_shape_to_byte_shape((64,), C.GGMLQuantizationType.FTQ)
+        with self.assertRaises(ValueError):
+            C.quant_shape_from_byte_shape((64,), C.GGMLQuantizationType.FTQ)
 
     def test_value_types_are_the_spec(self):
         self.assertEqual({m.name: m.value for m in C.GGUFValueType}, SPEC_VALUE_TYPES)
@@ -233,6 +238,17 @@ class Adders(unittest.TestCase):
             self.assertEqual(len(a), len(b))
             self.assertEqual(a, b)
             self.assertGreater(len(a), 500)
+
+    def test_iq_pack_bf16_bytes_routes_ftq_through_strata_quants(self):
+        import iq_pack  # noqa: E402
+        import strata_quants  # noqa: E402
+        from unittest import mock  # noqa: E402
+
+        sample_f32 = np.arange(32, dtype=np.float32) * 0.25
+        with mock.patch.object(strata_quants, "dequantize", return_value=sample_f32) as mocked:
+            out = iq_pack.bf16_bytes(np.zeros(64, dtype=np.uint8), "FTQ")
+        mocked.assert_called_once()
+        self.assertEqual(len(out), 32 * 2)
 
 
 if __name__ == "__main__":

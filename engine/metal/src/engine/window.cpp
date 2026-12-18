@@ -22,6 +22,9 @@
 #include "stream.h"
 #include "geo.h"
 #include "msl_libs.h"
+#ifdef STRATA_HAVE_FTQ
+#include "ftq_metal_bridge.hpp"
+#endif
 #include "loop_vhead.h"
 #include "../../../src/image/vae/safetensors_lite.hpp"   // --loop-adapter (loop.inc)
 #include <fstream>
@@ -239,7 +242,7 @@ struct PromptBufs {
     int gu3[4] = {}, dn3[4] = {};
     mtl::Buffer R, R2, bo, inj[2], xn, xnh, V, loh, mixed, mixh, qkv, z, al, be, yg, ygh, gqn, gkn, gvc, ggb, gkq, go, qfull,
         kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta,
-        stok, sw, pos, XS, HS, YE, yr, gsh, ush, hh, ys, sgv, WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr,
+        stok, sw, pos, XS, HS, YE, yr, gsh, ush, hh, ys, sgv, ftq_h, WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr,
         Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv, mixr, GU,
         gwy_U, gwy_W, gwy_lg, gwy_M;
     // Buffer has no releasing destructor. Keep each allocation once for workspace growth.
@@ -363,7 +366,7 @@ private:
             return v;
         }();
         if (!skip.empty()) {
-            const std::string& k = pkey_of_[d.p];
+            const std::string& k = d.p ? pkey_of_[d.p] : std::string("ftq_custom");
             for (const auto& w : skip)
                 if (k.find(w) != std::string::npos) { d.indirect = nullptr; d.grid[0] = 0; break; }
         }
@@ -621,8 +624,12 @@ public:
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
     void at_cut(int s) {
         if (run_cut_l_ && (size_t) s < run_cut_l_->size()) s = (*run_cut_l_)[(size_t) s];   // (looped: the cut's physical layer)
-        st_->at_layer(s, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
+        const int32_t* ids = cut_ids_ ? cut_ids_ : ids_.as<int32_t>();
+        st_->at_layer(s, seg_T_, TOPK, ids, st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
                       predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
+#ifdef STRATA_HAVE_FTQ
+        if (ftq_ && ftq_->has_streaming_moe()) ftq_->sync_streaming_layer(s, *st_, ids, seg_T_ * TOPK);
+#endif
     }
 private:
     std::vector<float> ple_hist_;    // NG_HIST x hc_dim normalized rows, row-fastest
@@ -753,6 +760,9 @@ private:
     int lchain_ = -1;
     bool chain_ = false;
     mtl::Buffer dout_, dprob_, posv_, dmap_;
+#ifdef STRATA_HAVE_FTQ
+    std::unique_ptr<FtqMetalBridge> ftq_;
+#endif
 };
 
 namespace {
@@ -921,7 +931,19 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         if (W_.handle == nullptr) { err = "metal window: cannot wrap " + shard1 + " as a Metal buffer"; return false; }
     }
     n_vocab_ = (int64_t) T("output.weight").shape[1];
-    if (const gguf::Tensor* e0 = f_.find("blk.0.ffn_gate_exps.weight")) gyro_dense_ = e0->type >= 144;
+    if (const gguf::Tensor* e0 = f_.find("blk.0.ffn_gate_exps.weight")) gyro_dense_ = e0->type >= 144 && e0->type != ref::FTQ;
+#ifdef STRATA_HAVE_FTQ
+    {
+        bool any_ftq = false;
+        for (const auto& kv : f_.tensors) {
+            if (kv.second.type == ref::FTQ) { any_ftq = true; break; }
+        }
+        if (any_ftq) {
+            ftq_ = std::make_unique<FtqMetalBridge>();
+            if (!ftq_->init(*cx_, f_, G_NL, nexp_, N, NFF, TOPK, err)) return false;
+        }
+    }
+#endif
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
@@ -1113,6 +1135,15 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                         if (!st_->read(raw.data(), x.bytes, x.offset)) { std::fprintf(stderr, "strata metal: read failed\n"); std::exit(6); }
                         src = raw.data();
                     }
+#ifdef STRATA_HAVE_FTQ
+                    if (x.type == ref::FTQ) {
+                        std::string derr;
+                        if (!FtqMetalBridge::decode_blob_f32(src, x.bytes, tmp.data(), ne, derr)) {
+                            std::fprintf(stderr, "strata metal: FTQ HC decode failed (%s): %s\n", x.name.c_str(), derr.c_str());
+                            std::exit(6);
+                        }
+                    } else
+#endif
                     ref::dequant(x.type, src, tmp.data(), ne);
                     // a Q6_K / IQ4_NL matrix (Gyro) goes through BF16 first: the form the pack gives the CUDA engine
                     // (tools/iq_pack.py --compat-bf16), so the Q8_0 copy below is made from the same numbers
@@ -1126,9 +1157,21 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                      names.size(), tot / 1e6, now_ms() - tq);
     }
     if (stream_) {
-        std::vector<std::string> skip;   // the BF16 originals of the Q8_0 HC copies are not read again
+        std::vector<std::string> skip;   // the BF16 originals of the Q8_0 HC copies and any in-file MTP tail layer are not read into trunk W_
         if (hc_q8_)
             for (const auto& kv : q8off_) skip.push_back(kv.first);
+#ifdef STRATA_HAVE_FTQ
+        if (ftq_) {
+            for (const auto& kv : f_.tensors) {
+                if (kv.first.rfind("nextn.", 0) == 0) { skip.push_back(kv.first); continue; }
+                if (kv.first.rfind("blk.", 0) == 0) {
+                    char* endp = nullptr;
+                    const long bnum = std::strtol(kv.first.c_str() + 4, &endp, 10);
+                    if (endp && *endp == '.' && bnum >= G_NL) skip.push_back(kv.first);
+                }
+            }
+        }
+#endif
         if (!st_->load_dense(f_, *cx_, skip, W_, err)) return false;
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
         st_pred_ = !(e && std::atoi(e) <= 0);
@@ -1141,6 +1184,19 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                         for (int c = nexp_; c < NEXP; ++c) pb->as<float>()[r * 512 + c] = -INFINITY;
         }
     }
+#ifdef STRATA_HAVE_FTQ
+    if (ftq_) {
+        const gguf::Tensor& te = T("token_embd.weight");
+        if (te.type == ref::FTQ) {
+            const uint32_t exp_cols = (te.shape.size() > 0) ? (uint32_t) te.shape[0] : (uint32_t) N;
+            const uint32_t exp_rows = (te.shape.size() > 1) ? (uint32_t) te.shape[1] : 1u;
+            if (!ftq_->bind_host_embedding((const uint8_t*) W_.ptr + te.offset, te.bytes,
+                                           exp_rows, exp_cols, err)) {
+                return false;
+            }
+        }
+    }
+#endif
     ple_on_ = ss.ple.ready() && f_.find("blk.1.ple_key.weight") != nullptr;
     // ple_conv_add reads F16.  F32 (Unsloth's UD-IQ3_XXS and up, Q8_0) and BF16 (Unsloth's UD-IQ1_S / IQ1_M / Q2_0 /
     // IQ2_XS / Q2_K_XL and their BF16 file) are narrowed here, as tools/iq_pack.py does for the host's pack; a BF16 tensor
@@ -1171,6 +1227,17 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
 
 void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const Act& x, const mtl::Buffer& y,
                   size_t y_stride, int ntok, size_t y_off, const mtl::Buffer* wb) {
+#ifdef STRATA_HAVE_FTQ
+    if (t.type == ref::FTQ) {
+        if (!ftq_) {
+            std::fprintf(stderr, "strata metal: FTQ bridge missing for tensor %s\n", t.name.c_str());
+            std::exit(5);
+        }
+        ftq_->push_gemm_f32(ds, t, wb ? *wb : W_, x.b, 0, (uint32_t) ntok, y, y_off, (uint64_t) y_stride, !nb_);
+        nb_ = false;
+        return;
+    }
+#endif
     const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
     const int ty = t.type;
     int L = 16, Rr = 1, S = 4, K = 1;
@@ -1605,6 +1672,41 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         MoeArgs a{};
         const gguf::Tensor &tg_ = T(b + "ffn_gate_exps.weight"), &tu = T(b + "ffn_up_exps.weight"),
                            &td = T(b + "ffn_down_exps.weight");
+#ifdef STRATA_HAVE_FTQ
+        if (ftq_ && tg_.type == ref::FTQ) {
+            a.n_embd = N;
+            a.n_ff = NFF;
+            a.n_tok = ntok;
+            a.topk = TOPK;
+            a.n_expert = nexp_;
+            mtl::Dispatch r;
+            r.p = P(lib_, "moe_route", {}, "moe_route");
+            r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
+            r.tg[0] = 512;
+            push(ds, r);
+            {
+                GlueArgs ga{NFF, MAXT, N, TOPK};
+                mtl::Dispatch d;
+                d.p = P(lib_, "swiglu_prep", x16c(), x16k("swiglu_prep"));
+                d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
+                d.grid[0] = NFF / 16;
+                d.grid[1] = ntok;
+                d.tg[0] = 16;
+                nb_ = true;
+                push(ds, d);
+            }
+            gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
+            loop_lora(ds, l, kShDown, XH_.b, NFF, ysh_, 0, N, ntok);
+            if (cuts_) cuts_->push_back((int) ds.size());
+            if (cut_l_) cut_l_->push_back(l);
+            ftq_->push_moe_routed(ds, l, tg_, tu, td, W_, stream_, ids_, wts_, XF_.b, 0, h_, ye_, (uint32_t) ntok);
+            ftq_->push_moe_out(ds, ye_, ysh_, sg_, bo_, (uint32_t) ntok);
+            loop_lora(ds, l, kMlp, XF_.b, N, bo_, 0, N, ntok);
+            if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0 && loop_tap_here(l))
+                tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);
+            return;
+        }
+#endif
         a.gate_off = tg_.offset;
         a.up_off = tu.offset;
         a.down_off = td.offset;
@@ -1626,7 +1728,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const bool dq2 = td.type == ref::Q2_0;
         // the trellis gate/up: 16 lanes a row, 2 rows a lane (expert_parity --bench --sweep, M4, TQK6, 10 experts: 166.6 us a layer
         // against 174.5 for 32,2,4 and 196.8 for 32,1,4; also the fastest at 2 and 3 tokens)
-        const bool tq_ = tg_.type >= 144;
+        const bool tq_ = tg_.type >= 144 && tg_.type != ref::FTQ;
         int gl = tq_ ? 16 : 32, gr = tq_ ? 2 : 1, gs = 4, ds_ = 4;
         // the down tile: Q2_0 8,1; else 4,2 - but on the M4 (no M5 layout) Q5_1 4,1 and Q8_0 8,1 (4,2 spills there:
         // 24-36 GB/s, mac-kern 513fc615)
@@ -1790,12 +1892,24 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
     const gguf::Tensor& te = T("token_embd.weight");
-    const size_t rb = ref::row_bytes(te.type, N);
-    for (int t = 0; t < Tn; ++t) {
-        float* r = R_.as<float>() + (size_t) t * HC * N;
-        if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
-        else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
-        for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+#ifdef STRATA_HAVE_FTQ
+    if (ftq_ && te.type == ref::FTQ) {
+        for (int t = 0; t < Tn; ++t) {
+            float* r = R_.as<float>() + (size_t) t * HC * N;
+            if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
+            else if (!ftq_->embed_rows(&tokens[t], 1, r, err)) return false;
+            for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+        }
+    } else
+#endif
+    {
+        const size_t rb = ref::row_bytes(te.type, N);
+        for (int t = 0; t < Tn; ++t) {
+            float* r = R_.as<float>() + (size_t) t * HC * N;
+            if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
+            else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
+            for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+        }
     }
     // ---- the PLE rows (the table read is the shared host code's), projected on the GPU
     if (ple_on_) {
@@ -2119,6 +2233,9 @@ bool Window::stream_arena(std::string& err) {
                      budget / gb, st_->shrink_to() / gb);
         budget = (double) st_->shrink_to();
     }
+#ifdef STRATA_HAVE_FTQ
+    if (ftq_ && !ftq_->init_streaming_moe(*st_, err)) return false;
+#endif
     if (pg_on && !prompt_gemm_init(err)) return false;
     {   // what the process really holds now, against the plan and the cap (a number that disagrees is a bug in the count)
         const ProcMem pm1 = proc_mem();
@@ -2829,16 +2946,37 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     madvise(fm_.map, fm_.map_bytes, MADV_WILLNEED);
     Wm_ = cx_->wrap(fm_.map, fm_.map_bytes);
     if (Wm_.handle == nullptr) { err = "metal mtp: cannot wrap " + gguf_path; return false; }
+#ifdef STRATA_HAVE_FTQ
+    {
+        const gguf::Tensor* fg = fm_.find("mtp.layers.0.mlp.experts.gate_proj");
+        const auto sit = fm_.meta_str.find("qwen4exp.ftq_mtp_source");
+        if ((fg && fg->type == ref::FTQ) || sit != fm_.meta_str.end()) {
+            if (!ftq_) {
+                ftq_ = std::make_unique<FtqMetalBridge>();
+                if (!ftq_->init(*cx_, f_, G_NL, nexp_, N, NFF, TOPK, err)) return false;
+            }
+            const std::string src_path = sit != fm_.meta_str.end() ? sit->second : "";
+            const std::string src_layer = fm_.meta_str.count("qwen4exp.ftq_mtp_layer")
+                                              ? fm_.meta_str.at("qwen4exp.ftq_mtp_layer")
+                                              : "blk." + std::to_string(G_NL) + ".";
+            int mtp_ne = nexp_;
+            if (const gguf::Tensor* gt = fm_.find("mtp.layers.0.mlp.gate.weight"); gt && gt->shape.size() > 1)
+                mtp_ne = (int) gt->shape[1];
+            if (!ftq_->init_mtp(*cx_, fm_, Wm_, &f_, &W_, st_.get(), src_path, src_layer, mtp_ne, err)) return false;
+        }
+    }
+#endif
     // vLLM's GemmaRMSNorm scales by (1 + w): the F32 norms folded once (tools/mtp_rt.py does the same for CUDA)
     size_t tot = 0;
     for (const auto& kv : fm_.tensors)
         if (kv.second.type == 0) { mnorm_off_[kv.first] = tot; tot += (kv.second.bytes + 255) / 256 * 256; }
     mnorm_ = cx_->alloc(tot + 256);
+    const bool norms_folded = fm_.meta_str.count("qwen4exp.mtp_norms_folded") > 0;
     for (const auto& kv : mnorm_off_) {
         const gguf::Tensor& x = fm_.tensors.at(kv.first);
         const float* src = (const float*) ((const uint8_t*) fm_.map + x.offset);
         float* dst = (float*) (mnorm_.as<uint8_t>() + kv.second);
-        for (uint64_t i = 0; i < x.bytes / 4; ++i) dst[i] = src[i] + 1.0f;
+        for (uint64_t i = 0; i < x.bytes / 4; ++i) dst[i] = norms_folded ? src[i] : (src[i] + 1.0f);
     }
     {
         const strata_metal::MslLib L = strata_metal::lib_mtp(engine_msl_dir());
@@ -2907,6 +3045,9 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
             int32_t id;
             while (std::fread(&id, 4, 1, f) == 1) if (id >= 0 && id < n_vocab_) dvocab_.push_back(id);
             std::fclose(f);
+        }
+        if (!dvocab_.empty() && T("output.weight").type == ref::FTQ) {
+            dvocab_.clear();
         }
         if (!dvocab_.empty()) {
             const gguf::Tensor& h = T("output.weight");
@@ -3009,11 +3150,23 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     struct CombArgs { uint32_t n, hc, n_tok, h_stride; };
     // ---- the embedding rows (host tokens: dequantized on the CPU into the shared buffer)
     const gguf::Tensor& te = T("token_embd.weight");
-    const size_t rb = ref::row_bytes(te.type, N);
-    if (tokens)
-        for (int i = 0; i < n; ++i)
-            ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[i] * rb,
-                         (membp_ ? *membp_ : memb_).as<float>() + (size_t) (erow + i) * N, N);
+    if (tokens) {
+#ifdef STRATA_HAVE_FTQ
+        if (ftq_ && te.type == ref::FTQ) {
+            std::string eerr;
+            if (!ftq_->embed_rows(tokens, n, (membp_ ? *membp_ : memb_).as<float>() + (size_t) erow * N, eerr)) {
+                std::fprintf(stderr, "strata metal mtp: %s\n", eerr.c_str());
+                std::exit(5);
+            }
+        } else
+#endif
+        {
+            const size_t rb = ref::row_bytes(te.type, N);
+            for (int i = 0; i < n; ++i)
+                ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[i] * rb,
+                             (membp_ ? *membp_ : memb_).as<float>() + (size_t) (erow + i) * N, N);
+        }
+    }
     const std::string L = "mtp.layers.0.";
     auto rms = [&](const mtl::Buffer& x, size_t xo, const std::string& w, mtl::Buffer& y, int width, int rows) {
         mtl::Dispatch d;
@@ -3035,6 +3188,14 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     auto gm = [&](const std::string& name, const Act& x, const mtl::Buffer& y, size_t y_stride, int rows, size_t y_off = 0) {
         // a GEMV on the MTP model's tensor (the window's gemv() reads the main model's buffer)
         const gguf::Tensor& tt = TQ(name);
+#ifdef STRATA_HAVE_FTQ
+        if (tt.type == ref::FTQ) {
+            if (!ftq_) { std::fprintf(stderr, "strata metal: FTQ bridge missing for MTP tensor %s\n", name.c_str()); std::exit(5); }
+            ftq_->push_gemm_f32(ds, tt, MB(name), x.b, 0, (uint32_t) rows, y, y_off, (uint64_t) y_stride, !nb_);
+            nb_ = false;
+            return;
+        }
+#endif
         const int n_in = (int) tt.shape[0], n_out = tt.shape.size() > 1 ? (int) tt.shape[1] : 1, ty = tt.type;
         int Lq = 16, Rr = 1, S = 4, K = 1;
         if (n_in >= 6144) { Lq = 32; Rr = 1; S = 8; K = 2; }
@@ -3158,6 +3319,33 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         one("q4m_combine", {mtl::Arg::B(ye_), mtl::Arg::B(wts_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::B(mbo_), mtl::Arg::V(sa)}, (N + 255) / 256, 1, 256);
     }
     if (!mtp_sx_) {
+#ifdef STRATA_HAVE_FTQ
+        if (ftq_ && ftq_->has_mtp_moe()) {
+            MoeArgs a{};
+            a.n_embd = N; a.n_ff = NFF; a.n_tok = 1; a.topk = TOPK;
+            const gguf::Tensor& tgate = TQ(L + "mlp.gate.weight");
+            a.n_expert = (uint32_t) (tgate.shape.size() > 1 ? tgate.shape[1] : NEXP);
+            mtl::Dispatch r;
+            r.p = P(lib_, "moe_route", {}, "moe_route");
+            r.args = {mtl::Arg::B(logits_), mtl::Arg::B(ids_), mtl::Arg::B(wts_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
+            r.tg[0] = 512;
+            push(ds, r);
+            {
+                GlueArgs ga{NFF, MAXT, N, TOPK};
+                mtl::Dispatch d;
+                d.p = P(lib_, "swiglu_prep", {}, "swiglu_prep");
+                d.args = {mtl::Arg::B(gsh_), mtl::Arg::B(ush_), mtl::Arg::B(XH_.b), mtl::Arg::V(ga)};
+                d.grid[0] = NFF / 16; d.grid[1] = 1; d.tg[0] = 16;
+                nb_ = true;
+                push(ds, d);
+            }
+            gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, 1);
+            const gguf::Tensor dummy{};
+            ftq_->push_moe_routed(ds, 0, dummy, dummy, dummy, Wm_, false, ids_, wts_, XF_.b, 0, h_, ye_, 1, true);
+            ftq_->push_moe_out(ds, ye_, ysh_, sg_, mbo_, 1);
+        } else
+#endif
+        {
         MoeArgs a{};
         const gguf::Tensor &tgu = TM(L + "mlp.experts.gate_up_proj"), &td = TM(L + "mlp.experts.down_proj");
         a.gu_row = (uint32_t) ref::row_bytes(tgu.type, N);
@@ -3218,6 +3406,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         cb.args = {mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::B(ysh_), mtl::Arg::B(sg_), mtl::Arg::B(mbo_), mtl::Arg::V(ca)};
         cb.grid[0] = (N + 255) / 256; cb.tg[0] = 256;
         push(ds, cb);
+        }
     }
     // the layer's write (R updated in place: the next draft step's input residual) and the final mixer
     gr_read_m(ds, "mtp.hyper_connection_mixer", mR_, mbo_, minj_[1], minj_[0], true, XA_, true, 1);
@@ -3376,7 +3565,7 @@ struct Window::PromptGemm {
     bool k4 = false, gu_v3 = false, dn_v3 = false, flash = false;
     mtl::Buffer R, bo, inj[2], xnh, V, loh, mixed, mixh, qkv, z, al, be, ygh, gqn, gkn, gvc, ggb, gkq, go, yg, qfull, kcur, vcur,
         iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta, stok, sw, pos,
-        XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, keyn, qn, gated, normW;
+        XS, HS, YE, yr, gsh, ush, hh, ys, sgv, ftq_h, emb, embh, pkey, pval, keyn, qn, gated, normW;
     mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
     mtl::Buffer mixr;   // Gyro: the rotated gate/up input rows [MT][N]
 };
@@ -3422,7 +3611,7 @@ bool Window::prompt_gemm_init(std::string& err) {
     p.k4 = ::coop_k4(*cx_);
     const char* eg = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // v2 | v3 (default: v3 with the M5's layout)
     p.gu_v3 = p.dn_v3 = eg ? std::string(eg) == "v3" : p.k4;
-    if (T("blk.0.ffn_gate_exps.weight").type >= 144) p.gu_v3 = p.dn_v3 = false;   // the trellis experts have the v2 kernels only
+    if (const int eg0 = T("blk.0.ffn_gate_exps.weight").type; eg0 >= 144 && eg0 != ref::FTQ) p.gu_v3 = p.dn_v3 = false;   // the trellis experts have the v2 kernels only
     const char* eq = std::getenv("STRATA_METAL_PROMPT_QSA");       // v1 | flash (default: flash with the M5's layout)
     p.flash = eq ? std::string(eq) == "flash" : p.k4;
     const size_t MT = (size_t) C;
@@ -3462,6 +3651,9 @@ bool Window::prompt_gemm_init(std::string& err) {
         p.stok = AB(4 * mr); p.sw = F32(mr); p.pos = AB(4 * MT * TOPK); p.XS = F16(mr * N); p.HS = F16(mr * NFF);
         p.YE = F32(mr * N); p.yr = F32(MT * N); p.gsh = F32(MT * NFF); p.ush = F32(MT * NFF); p.hh = F16(MT * NFF);
         p.ys = F32(MT * N); p.sgv = F32(MT);
+#ifdef STRATA_HAVE_FTQ
+        p.ftq_h = (ftq_ && NFF > N) ? F32(mr * NFF) : p.YE;
+#endif
         if (had_on_) p.mixr = F32(MT * N);
         p.WD = F16((size_t) (LR + HC) * HC * N); p.WU = F16((size_t) HC * N * LR); p.Wqkv = F16((size_t) G_CONV * N);
         p.Wz = F16((size_t) G_ZV * N); p.Wal = F16((size_t) G_HV * N); p.Wbe = F16((size_t) G_HV * N); p.Wout = F16((size_t) N * G_QOUT);
@@ -3509,13 +3701,28 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     // ---- the embeddings into every stream, the PLE rows
     {
         const gguf::Tensor& te = TN("token_embd.weight");
-        const size_t rb = ref::row_bytes(te.type, N);
         mrope_sync(pos0, T);
-        for (int t = 0; t < T; ++t) {
-            float* r = p.R.as<float>() + (size_t) t * HC * N;
-            if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
-            else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
-            for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+#ifdef STRATA_HAVE_FTQ
+        if (ftq_ && te.type == ref::FTQ) {
+            for (int t = 0; t < T; ++t) {
+                float* r = p.R.as<float>() + (size_t) t * HC * N;
+                if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
+                else {
+                    const int32_t tok = tokens[t];
+                    if (!ftq_->embed_rows(&tok, 1, r, err)) return false;
+                }
+                for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+            }
+        } else
+#endif
+        {
+            const size_t rb = ref::row_bytes(te.type, N);
+            for (int t = 0; t < T; ++t) {
+                float* r = p.R.as<float>() + (size_t) t * HC * N;
+                if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
+                else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
+                for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+            }
         }
     }
     strata::core::SessionState& ss = *ss_;
@@ -3557,6 +3764,16 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     };
     auto dq = [&](const gguf::Tensor& t, const mtl::Buffer& out, size_t out_off = 0, uint32_t perm = 0) {
         const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
+#ifdef STRATA_HAVE_FTQ
+        if (t.type == ref::FTQ && q8off_.count(t.name)) {
+            dqb(Q8_, q8off_.at(t.name), ref::Q8_0, n_in, n_out, out, out_off, perm);
+            return;
+        }
+        if (ftq_ && t.type == ref::FTQ) {
+            ftq_->push_decode_f16(ds, t, W_, out, out_off, true);
+            return;
+        }
+#endif
         if (hc_q8_ && q8off_.count(t.name)) dqb(Q8_, q8off_.at(t.name), ref::Q8_0, n_in, n_out, out, out_off, perm);
         else dqb(W_, t.offset, t.type, n_in, n_out, out, out_off, perm);
     };
@@ -3686,6 +3903,14 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         gemm(p.mixh, p.Wr, p.logits, T, nexp_, N);
         const uint32_t nt = (uint32_t) T;
         D(PP(p.lib, "route_topk"), {mtl::Arg::B(p.logits), mtl::Arg::B(p.ids), mtl::Arg::B(p.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (T + 7) / 8, 1, 256);
+#ifdef STRATA_HAVE_FTQ
+        if (ftq_ && eg.type == ref::FTQ) {
+            if (stream_) cuts.push_back((int) ds.size());
+            ftq_->push_moe_routed(ds, l, eg, TN(b + "ffn_up_exps.weight"), ed, W_, stream_, p.ids, p.wts, p.mixed, 0,
+                                  (NFF > N) ? p.ftq_h : p.YE, p.yr, (uint32_t) T);
+        } else
+#endif
+        {
         const int nent = T * TOPK, nblk = (nent + 1023) / 1024;
         // this layer's tiles and the grid x each one is dispatched over, computed together (src/moe_tiles.h): the
         // tile is the layer's own quant type's, so a K-quant layer's gate/up grid is 640 / 16 and not 640 / 64
@@ -3757,6 +3982,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         const uint32_t ca[4] = {(uint32_t) T, N, TOPK, 0};
         D(PP(p.lib, "mm_combine"), {mtl::Arg::B(p.YE), mtl::Arg::B(p.pos), mtl::Arg::B(p.sw), mtl::Arg::B(p.yr), mtl::Arg::V(ca)},
           (T * N + 255) / 256, 1, 256);
+        }
         gemm(p.mixh, p.Wshg, p.gsh, T, NFF, N);
         gemm(p.mixh, p.Wshu, p.ush, T, NFF, N);
         const uint32_t nh = (uint32_t) T * NFF;

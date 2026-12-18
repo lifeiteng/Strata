@@ -35,6 +35,7 @@ GGML_TYPES: dict[int, str] = {
     143: "PTQ1_0", 144: "TQ2_T", 145: "TQK6", 146: "TQK7",
     # pair-trellis family added for Gyro-L (agentionai llama.cpp release/gyro-l)
     147: "TQP5", 148: "TQP6", 149: "TQP7",
+    202: "FTQ",
 }
 
 # GGUF metadata value type ids
@@ -64,6 +65,40 @@ BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {
 }
 
 
+_FTQ_LUT_BYTES = (2048, 1024, 4096, 2048)
+
+
+def ftq_blob_span_bytes(hdr64: bytes | memoryview) -> int | None:
+    """Compute exact serialized byte size of one FTQ1 blob from its 64-byte header."""
+    if len(hdr64) < 64:
+        return None
+    magic, fver = struct.unpack_from("<II", hdr64, 0)
+    ssz, abi, rows, cols, flags, rate_q3, lk, sk = struct.unpack_from("<IIIIIHBB", hdr64, 8)
+    payload_bytes, scales_bytes, _crc, has_lut = struct.unpack_from("<QQII", hdr64, 40)
+    if magic != 0x31515446 or fver != 1 or ssz != 32 or abi != 1:
+        return None
+    if rows == 0 or cols == 0 or (not (flags & 4) and (rate_q3 < 8 or rate_q3 > 64)) or lk > 3 or sk > 1 or (has_lut & ~1):
+        return None
+    if bool(flags & 8) != bool(has_lut):
+        return None
+    row_mult = 1 if (flags & 16) else (128 if (flags & 2) else 16)
+    col_mult = 128 if (flags & (1 | 16)) else 16
+    pr = ((rows + row_mult - 1) // row_mult) * row_mult
+    pc = ((cols + col_mult - 1) // col_mult) * col_mult
+    off = 64
+    off = (off + payload_bytes + 15) & ~15
+    off = (off + scales_bytes + 15) & ~15
+    if has_lut:
+        off = (off + _FTQ_LUT_BYTES[lk] + 15) & ~15
+    if flags & 1:
+        off = (off + (pc // 8) + 15) & ~15
+    if flags & 2:
+        off = (off + (pr // 8) + 15) & ~15
+    if flags & 4:
+        off = (off + (pr // 16) * 16 + 15) & ~15
+    return off
+
+
 @dataclasses.dataclass
 class TensorInfo:
     name: str
@@ -71,6 +106,7 @@ class TensorInfo:
     type_id: int
     type_name: str
     offset: int
+    _byte_size: int | None = None
 
     @property
     def elements(self) -> int:
@@ -80,6 +116,8 @@ class TensorInfo:
         return n
 
     def expected_bytes(self) -> int | None:
+        if self._byte_size is not None:
+            return self._byte_size
         geom = BLOCK_GEOMETRY.get(self.type_name)
         if geom is None:
             return None
@@ -152,6 +190,24 @@ class GGUFFile:
             self.alignment = align
         pos = self._pos
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
+        for t in self.tensors:
+            if t.type_id == 202:
+                n_slices = int(t.shape[2]) if len(t.shape) >= 3 else 1
+                cur = self._data_start + t.offset
+                total = 0
+                for _ in range(n_slices):
+                    if cur + 64 > self._size:
+                        total = 0
+                        break
+                    fh.seek(cur)
+                    sz = ftq_blob_span_bytes(fh.read(64))
+                    if not sz or cur + sz > self._size:
+                        total = 0
+                        break
+                    cur += sz
+                    total += sz
+                if total:
+                    t._byte_size = total
 
     def _str(self, fh) -> str:
         (n,) = self._unpack(fh, "<Q")

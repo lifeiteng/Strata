@@ -102,6 +102,69 @@ bool File::open(const std::string& p, std::string& err) {
     const uint64_t data = (pos + align - 1) / align * align;
     for (Tensor& t : ts) {
         t.offset += data;
+        if (t.type == 202) {
+            const uint64_t n_slices = (t.shape.size() >= 3) ? t.shape[2] : 1u;
+            const uint8_t* p = (const uint8_t*)map;
+            uint64_t off = t.offset;
+            uint64_t total = 0;
+            static constexpr uint64_t kLutSz[4] = {2048u, 1024u, 4096u, 2048u};
+            auto rd16 = [](const uint8_t* b) -> uint16_t { return (uint16_t)b[0] | ((uint16_t)b[1] << 8); };
+            auto rd32 = [](const uint8_t* b) -> uint32_t {
+                return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+            };
+            auto rd64 = [&rd32](const uint8_t* b) -> uint64_t {
+                return (uint64_t)rd32(b) | ((uint64_t)rd32(b + 4) << 32);
+            };
+            for (uint64_t s = 0; s < n_slices; ++s) {
+                if (off > file_bytes || file_bytes - off < 64u) {
+                    err = "FTQ tensor " + t.name + " truncated";
+                    return false;
+                }
+                const uint8_t* h = p + off;
+                if (rd32(h + 0) != 0x31515446u || rd32(h + 4) != 1u || rd32(h + 8) != 32u || rd32(h + 12) != 1u) {
+                    err = "FTQ tensor " + t.name + " has invalid FTQ1 header";
+                    return false;
+                }
+                const uint32_t rows = rd32(h + 16), cols = rd32(h + 20), flags = rd32(h + 24);
+                const uint16_t rq3 = rd16(h + 28);
+                const uint8_t lk = h[30], sk = h[31];
+                const uint64_t pl = rd64(h + 40), sc = rd64(h + 48);
+                const uint32_t has_lut = rd32(h + 60);
+                if (rows == 0 || cols == 0 || (!(flags & 4u) && (rq3 < 8u || rq3 > 64u)) ||
+                    lk > 3u || sk > 1u || (has_lut & ~1u) != 0u || ((flags & 8u) != 0u) != (has_lut != 0u)) {
+                    err = "FTQ tensor " + t.name + " has invalid metadata";
+                    return false;
+                }
+                const uint32_t rm = (flags & 16u) ? 1u : ((flags & 2u) ? 128u : 16u);
+                const uint32_t cm = (flags & (1u | 16u)) ? 128u : 16u;
+                const uint32_t pr = (rows + rm - 1u) / rm * rm;
+                const uint32_t pc = (cols + cm - 1u) / cm * cm;
+                const uint64_t avail = file_bytes - off;
+                auto adv16 = [&](uint64_t& cur_off, uint64_t len) -> bool {
+                    if (len > avail - cur_off) return false;
+                    const uint64_t end = cur_off + len;
+                    if (end > UINT64_MAX - 15ull) return false;
+                    const uint64_t al = (end + 15ull) & ~15ull;
+                    if (al > avail) return false;
+                    cur_off = al;
+                    return true;
+                };
+                uint64_t cur = 64u;
+                if (!adv16(cur, pl) || !adv16(cur, sc) ||
+                    (has_lut && !adv16(cur, kLutSz[lk])) ||
+                    ((flags & 1u) && !adv16(cur, pc / 8u)) ||
+                    ((flags & 2u) && !adv16(cur, pr / 8u)) ||
+                    ((flags & 4u) && !adv16(cur, (uint64_t)(pr / 16u) * 16u))) {
+                    err = "FTQ tensor " + t.name + " overflows file";
+                    return false;
+                }
+                off += cur;
+                total += cur;
+            }
+            t.bytes = total;
+            tensors[t.name] = t;
+            continue;
+        }
         uint64_t n = 1;
         for (uint64_t d : t.shape) n *= d;
         uint64_t be = 0, bb = 0;

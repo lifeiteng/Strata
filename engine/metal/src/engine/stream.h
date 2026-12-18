@@ -174,6 +174,7 @@ public:
     uint32_t smap_of(int l, int e) const { return smap_.as<uint32_t>()[l * 512 + e]; }
     uint32_t slot_code(int s) const { return code_[(size_t) s]; }
     int n_slots() const { return (int) slots_.size(); }
+    uint64_t slot_byte_offset(int s) const { return (uint64_t) (code_[(size_t) s] & 0x0FFFFFFFu) * 16384ull; }
     // "" when every arena invariant holds, else the first one that does not.  Quiescent only (no read in flight):
     // the tests call it between windows.
     std::string check_invariants() const;

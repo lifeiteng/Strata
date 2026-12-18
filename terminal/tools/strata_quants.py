@@ -364,12 +364,252 @@ _DEQ = {"BF16": _bf16, "Q4_0": _q4_0, "Q4_1": _q4_1, "Q5_0": _q5_0, "Q5_1": _q5_
         "IQ1_M": _iq1_m, "IQ4_NL": _iq4_nl, "IQ4_XS": _iq4_xs, "Q2_0": _q2_0}
 
 
+_FTQ_LIB_CACHE = None
+
+
+def _load_ftq_lib():
+    global _FTQ_LIB_CACHE
+    if _FTQ_LIB_CACHE is not None:
+        return _FTQ_LIB_CACHE
+    import ctypes
+    import os
+    from pathlib import Path
+
+    here = Path(__file__).resolve()
+    cands = []
+    env_p = os.environ.get("FTQ_LIB_PATH")
+    if env_p:
+        cands.append(Path(env_p))
+    root_parent = here.parents[3]
+    for rel in (
+        "FTQ/build/macos-arm64/libftq.dylib",
+        "FTQ/build/macos-arm64/libftq.3.dylib",
+        "FTQ/build/cpu-v2/libftq.dylib",
+        "FTQ/build-mac/libftq.dylib",
+        "FTQ/build/libftq.dylib",
+        "FTQ/build/linux-x64-cuda/libftq.so",
+        "FTQ/build/linux-x64-cuda/libftq.so.3",
+        "FTQ/build/linux-x64/libftq.so",
+        "FTQ/build/libftq.so",
+    ):
+        cands.append(root_parent / rel)
+    lib = None
+    for cp in cands:
+        if cp.is_file():
+            lib = ctypes.CDLL(str(cp))
+            break
+    if lib is None:
+        raise RuntimeError(f"cannot find libftq shared library to decode FTQ tensor (checked: {', '.join(str(c) for c in cands)})")
+
+    lib.ftq_abi_version.argtypes = []
+    lib.ftq_abi_version.restype = ctypes.c_uint32
+    abi = int(lib.ftq_abi_version())
+    if abi != 2:
+        raise RuntimeError(f"libftq ABI mismatch: got {abi}, expected 2")
+
+    class FtqFormat(ctypes.Structure):
+        _fields_ = [
+            ("struct_size", ctypes.c_uint32),
+            ("abi_version", ctypes.c_uint32),
+            ("rows", ctypes.c_uint32),
+            ("cols", ctypes.c_uint32),
+            ("flags", ctypes.c_uint32),
+            ("rate_q3", ctypes.c_uint16),
+            ("lut_kind", ctypes.c_uint8),
+            ("scale_kind", ctypes.c_uint8),
+            ("fine_delta", ctypes.c_float),
+            ("lut_id", ctypes.c_uint16),
+            ("lut_version", ctypes.c_uint16),
+        ]
+
+    class FtqBlobLayout(ctypes.Structure):
+        _fields_ = [
+            ("fmt", FtqFormat),
+            ("blob_bytes", ctypes.c_uint64),
+            ("payload_offset", ctypes.c_uint64),
+            ("payload_bytes", ctypes.c_uint64),
+            ("scales_offset", ctypes.c_uint64),
+            ("scales_bytes", ctypes.c_uint64),
+            ("lut_offset", ctypes.c_uint64),
+            ("lut_bytes", ctypes.c_uint64),
+            ("signs_in_offset", ctypes.c_uint64),
+            ("signs_in_bytes", ctypes.c_uint64),
+            ("signs_out_offset", ctypes.c_uint64),
+            ("signs_out_bytes", ctypes.c_uint64),
+            ("row_meta_offset", ctypes.c_uint64),
+            ("row_meta_bytes", ctypes.c_uint64),
+            ("crc32", ctypes.c_uint32),
+            ("flags_ext", ctypes.c_uint32),
+        ]
+
+    class FtqBuf(ctypes.Structure):
+        _fields_ = [
+            ("handle", ctypes.c_uint64),
+            ("offset", ctypes.c_uint64),
+            ("size", ctypes.c_uint64),
+        ]
+
+    class FtqCmd(ctypes.Structure):
+        _fields_ = [
+            ("struct_size", ctypes.c_uint32),
+            ("backend", ctypes.c_uint32),
+            ("flags", ctypes.c_uint32),
+            ("n_workers", ctypes.c_uint32),
+            ("stream", ctypes.c_uint64),
+            ("encoder", ctypes.c_uint64),
+            ("scratch", FtqBuf),
+            ("pfor", ctypes.c_void_p),
+            ("pfor_ctx", ctypes.c_void_p),
+        ]
+
+    class FtqWeightBindDesc(ctypes.Structure):
+        _fields_ = [
+            ("struct_size", ctypes.c_uint32),
+            ("flags", ctypes.c_uint32),
+            ("blob", FtqBuf),
+            ("host_hdr64", ctypes.c_void_p),
+            ("fmt", ctypes.c_void_p),
+            ("sections", ctypes.c_void_p),
+            ("host_tensor", ctypes.c_void_p),
+            ("generation", ctypes.c_uint64),
+        ]
+
+    class FtqWeightInfo(ctypes.Structure):
+        _fields_ = [
+            ("struct_size", ctypes.c_uint32),
+            ("backend", ctypes.c_uint32),
+            ("padded_rows", ctypes.c_uint32),
+            ("padded_cols", ctypes.c_uint32),
+            ("caps", ctypes.c_uint32),
+            ("reserved", ctypes.c_uint32),
+            ("generation", ctypes.c_uint64),
+            ("fmt", FtqFormat),
+            ("signs_in", FtqBuf),
+            ("signs_out", FtqBuf),
+        ]
+
+    class FtqDecodeOp(ctypes.Structure):
+        _fields_ = [
+            ("struct_size", ctypes.c_uint32),
+            ("tile_row_begin", ctypes.c_uint32),
+            ("tile_row_end", ctypes.c_uint32),
+            ("dst_dtype", ctypes.c_uint32),
+            ("domain", ctypes.c_uint32),
+            ("flags", ctypes.c_uint32),
+            ("dst", FtqBuf),
+            ("dst_scales", FtqBuf),
+            ("dst_row_stride_bytes", ctypes.c_uint64),
+        ]
+
+    lib.ftq_blob_parse_header_bounded.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.POINTER(FtqBlobLayout)]
+    lib.ftq_blob_parse_header_bounded.restype = ctypes.c_int
+    lib.ftq_ctx_create_cpu.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.ftq_ctx_create_cpu.restype = ctypes.c_int
+    lib.ftq_ctx_destroy.argtypes = [ctypes.c_void_p]
+    lib.ftq_ctx_destroy.restype = None
+    lib.ftq_weight_bind.argtypes = [ctypes.c_void_p, ctypes.POINTER(FtqWeightBindDesc), ctypes.POINTER(ctypes.c_void_p)]
+    lib.ftq_weight_bind.restype = ctypes.c_int
+    lib.ftq_weight_get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(FtqWeightInfo)]
+    lib.ftq_weight_get_info.restype = ctypes.c_int
+    lib.ftq_weight_destroy.argtypes = [ctypes.c_void_p]
+    lib.ftq_weight_destroy.restype = None
+    lib.ftq_decode.argtypes = [ctypes.c_void_p, ctypes.POINTER(FtqCmd), ctypes.c_void_p, ctypes.POINTER(FtqDecodeOp)]
+    lib.ftq_decode.restype = ctypes.c_int
+
+    _FTQ_LIB_CACHE = (lib, ctypes, FtqBlobLayout, FtqBuf, FtqCmd, FtqWeightBindDesc, FtqWeightInfo, FtqDecodeOp)
+    return _FTQ_LIB_CACHE
+
+
+def _ftq_dequantize(data: np.ndarray) -> np.ndarray:
+    """Decode one or more concatenated FTQ1 blobs to flat float32 via cached libftq v2."""
+    lib, ctypes, FtqBlobLayout, FtqBuf, FtqCmd, FtqWeightBindDesc, FtqWeightInfo, FtqDecodeOp = _load_ftq_lib()
+    buf = np.ascontiguousarray(data).view(np.uint8).reshape(-1)
+    cbuf = (ctypes.c_uint8 * buf.nbytes).from_buffer_copy(buf.tobytes())
+    base_addr = ctypes.addressof(cbuf)
+    total = buf.nbytes
+    pos = 0
+    slices = []
+
+    ctx = ctypes.c_void_p()
+    st = lib.ftq_ctx_create_cpu(None, ctypes.byref(ctx))
+    if st != 0 or not ctx.value:
+        raise RuntimeError(f"ftq_ctx_create_cpu failed with status {st}")
+
+    cmd = FtqCmd(
+        struct_size=ctypes.sizeof(FtqCmd),
+        backend=1,  # FTQ_BACKEND_CPU
+        flags=0,
+        n_workers=1,
+        stream=0,
+        encoder=0,
+        scratch=FtqBuf(0, 0, 0),
+        pfor=None,
+        pfor_ctx=None,
+    )
+    try:
+        while pos < total:
+            lay = FtqBlobLayout()
+            st = lib.ftq_blob_parse_header_bounded(
+                ctypes.c_void_p(base_addr + pos), ctypes.c_uint64(total - pos), ctypes.byref(lay)
+            )
+            if st != 0:
+                raise ValueError(f"ftq_blob_parse_header_bounded failed at byte {pos} with status {st}")
+
+            bind_desc = FtqWeightBindDesc(
+                struct_size=ctypes.sizeof(FtqWeightBindDesc),
+                flags=0,
+                blob=FtqBuf(base_addr + pos, 0, lay.blob_bytes),
+                host_hdr64=base_addr + pos,
+                fmt=None,
+                sections=None,
+                host_tensor=None,
+                generation=1,
+            )
+            w = ctypes.c_void_p()
+            st = lib.ftq_weight_bind(ctx, ctypes.byref(bind_desc), ctypes.byref(w))
+            if st != 0 or not w.value:
+                raise ValueError(f"ftq_weight_bind failed at byte {pos} with status {st}")
+            try:
+                wi = FtqWeightInfo(struct_size=ctypes.sizeof(FtqWeightInfo))
+                st = lib.ftq_weight_get_info(w, ctypes.byref(wi))
+                if st != 0:
+                    raise ValueError(f"ftq_weight_get_info failed at byte {pos} with status {st}")
+                rows, cols = int(wi.fmt.rows), int(wi.fmt.cols)
+                arr = np.empty((rows, cols), dtype=np.float32)
+                dop = FtqDecodeOp(
+                    struct_size=ctypes.sizeof(FtqDecodeOp),
+                    tile_row_begin=0,
+                    tile_row_end=0,
+                    dst_dtype=1,  # FTQ_DTYPE_F32
+                    domain=0,     # FTQ_DOMAIN_LOGICAL
+                    flags=0,
+                    dst=FtqBuf(arr.ctypes.data, 0, arr.nbytes),
+                    dst_scales=FtqBuf(0, 0, 0),
+                    dst_row_stride_bytes=cols * 4,
+                )
+                st = lib.ftq_decode(ctx, ctypes.byref(cmd), w, ctypes.byref(dop))
+                if st != 0:
+                    raise ValueError(f"ftq_decode failed at byte {pos} with status {st}")
+                slices.append(arr.reshape(-1))
+            finally:
+                lib.ftq_weight_destroy(w)
+            pos += int(lay.blob_bytes)
+    finally:
+        lib.ftq_ctx_destroy(ctx)
+
+    if not slices:
+        return np.empty(0, dtype=np.float32)
+    return slices[0] if len(slices) == 1 else np.concatenate(slices)
+
+
 def dequantize(data: np.ndarray, qtype) -> np.ndarray:
     name = _name(qtype)
     if name == "F32":
         return data.view(np.float32)
     if name == "F16":
         return data.view(np.float16).astype(np.float32)
+    if name == "FTQ" or qtype == 202:
+        return _ftq_dequantize(data)
     fn = _DEQ.get(name)
     if fn is None:
         raise NotImplementedError("Dequantization for %s is not yet implemented" % name)

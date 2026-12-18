@@ -22,6 +22,7 @@ ExpertLayout g_layout;
 }
 
 const ExpertLayout& expert_layout() { return g_layout; }
+ExpertLayout& expert_layout_mut() { return g_layout; }
 
 int cpu_isa_cap() {
     // STRATA_FORCE_ISA (tests, the experimental older-CPU builds): the engine's own dispatch acts as if this CPU
@@ -618,6 +619,16 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         }
         NativeFmt f;
         if (!native_fmt((int) gt, (int) dt, H, FF, f, err)) return false;
+#if defined(STRATA_HAVE_FTQ)
+        if (gt == kNativeTypeFtq && dt == kNativeTypeFtq) {
+            if (blob < 192) {
+                err = "native_experts.txt: layer " + std::to_string(l) + " FTQ blob too small (" + std::to_string(blob) + " B)";
+                return false;
+            }
+            f.bytes = (size_t) blob;
+            f.layer = (int) l;
+        } else
+#endif
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);

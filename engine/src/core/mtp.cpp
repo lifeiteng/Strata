@@ -24,6 +24,10 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #endif
+#if defined(STRATA_HAVE_FTQ_CUDA)
+#include "ftq/ftq.h"
+#include "strata/kernels/ftq_bridge.hpp"
+#endif
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gr.hpp"
@@ -340,6 +344,9 @@ MtpDrafter::~MtpDrafter() {
             if (t.kind == "q8_0") strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
         cudaFree(dense_);
     }
+#if defined(STRATA_HAVE_FTQ_CUDA)
+    if (owns_weights_ && ftq_experts_ && experts_) strata::kernels::ftq_cuda_unregister_moe_table(experts_);
+#endif
     if (owns_weights_ && experts_) cudaFree(experts_);
     if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
     strata::core::qsa_kv_host_release(st_);
@@ -467,6 +474,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         dense_ = shared->dense_;
         experts_ = shared->experts_;
         native_experts_ = shared->native_experts_;
+#if defined(STRATA_HAVE_FTQ_CUDA)
+        ftq_experts_ = shared->ftq_experts_;
+        std::memcpy(ftq_gu_hdr64_, shared->ftq_gu_hdr64_, 64);
+        std::memcpy(ftq_d_hdr64_, shared->ftq_d_hdr64_, 64);
+#endif
 #if defined(STRATA_HAVE_Q4S)
         q4s_experts_ = shared->q4s_experts_;
 #endif
@@ -479,6 +491,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
     const auto t_files = std::chrono::steady_clock::now();
+    std::vector<uint8_t> ftq_first_blob;
     // ---- the index and the dense weights
     if (shared == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
@@ -602,14 +615,29 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                           ", d_type=" + std::to_string(d_type) + ")";
                     return false;
                 }
-                expert_layout_ = strata::kernels::native_expert_layout(gu_type, d_type, g.n_embd, g.n_ff);
-                if (f_blob > 0 && f_blob != expert_layout_.bytes) {
-                    err = "mtp: experts.txt blob_bytes (" + std::to_string(f_blob) + ") does not match layout (" +
-                          std::to_string(expert_layout_.bytes) + ")";
-                    return false;
+#if defined(STRATA_HAVE_FTQ_CUDA)
+                if (gu_type == strata::kernels::kGgmlTypeFtq && d_type == strata::kernels::kGgmlTypeFtq) {
+                    if (f_blob < 192) {
+                        err = "mtp: experts.txt FTQ requires valid blob_bytes";
+                        return false;
+                    }
+                    expert_layout_ = strata::kernels::native_expert_layout(gu_type, d_type, g.n_embd, g.n_ff);
+                    expert_layout_.bytes = (size_t) f_blob;
+                    expert_blob_bytes_ = (uint64_t) f_blob;
+                    ftq_experts_ = true;
+                    native_experts_ = true;
+                } else
+#endif
+                {
+                    expert_layout_ = strata::kernels::native_expert_layout(gu_type, d_type, g.n_embd, g.n_ff);
+                    if (f_blob > 0 && f_blob != expert_layout_.bytes) {
+                        err = "mtp: experts.txt blob_bytes (" + std::to_string(f_blob) + ") does not match layout (" +
+                              std::to_string(expert_layout_.bytes) + ")";
+                        return false;
+                    }
+                    native_experts_ = true;
+                    expert_blob_bytes_ = expert_layout_.bytes;
                 }
-                native_experts_ = true;
-                expert_blob_bytes_ = expert_layout_.bytes;
             } else if (!fmt.empty() && fmt != "s2") {
                 err = "mtp: unknown experts.txt format: " + fmt;
                 return false;
@@ -712,6 +740,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             for (uint64_t off = 0; off < bytes;) {
                 const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
                 if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+#if defined(STRATA_HAVE_FTQ_CUDA)
+                if (off == 0 && ftq_experts_) {
+                    const size_t keep = (size_t) std::min<uint64_t>(n, expert_blob_bytes_);
+                    ftq_first_blob.assign(chunk.data(), chunk.data() + keep);
+                }
+#endif
                 cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
                 off += n;
             }
@@ -747,12 +781,83 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         for (uint64_t off = 0; off < bytes;) {
             const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
             if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+#if defined(STRATA_HAVE_FTQ_CUDA)
+            if (off == 0 && ftq_experts_) {
+                const size_t keep = (size_t) std::min<uint64_t>(n, expert_blob_bytes_);
+                ftq_first_blob.assign(chunk.data(), chunk.data() + keep);
+            }
+#endif
             cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
             off += n;
         }
         vram_ += bytes;
 #endif
     }
+#if defined(STRATA_HAVE_FTQ_CUDA)
+    if (ftq_experts_) {
+        if (!strata::kernels::ftq_cuda_init_device(device_, err)) return false;
+        if (shared == nullptr) {
+            if (!strata::kernels::ftq_parse_expert_blob_offsets(
+                    ftq_first_blob.data(), ftq_first_blob.size(),
+                    expert_layout_.up_off, expert_layout_.down_off,
+                    ftq_gu_hdr64_, ftq_d_hdr64_, err)) {
+                return false;
+            }
+            ftq_moe_class_desc ref_gu{}, ref_d{};
+            if (ftq_moe_class_desc_from_header(ftq_gu_hdr64_, &ref_gu) != FTQ_OK ||
+                ftq_moe_class_desc_from_header(ftq_d_hdr64_, &ref_d) != FTQ_OK ||
+                ref_gu.flags != 0u || ref_d.flags != 0u ||
+                ref_gu.rows != (uint32_t) g.n_ff || ref_gu.cols != (uint32_t) g.n_embd ||
+                ref_d.rows != (uint32_t) g.n_embd || ref_d.cols != (uint32_t) g.n_ff) {
+                err = "mtp: FTQ expert 0 has invalid or dimension-mismatched class";
+                return false;
+            }
+            FILE* vf = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
+            if (vf == nullptr) { err = "mtp: cannot reopen experts.bin for FTQ validation"; return false; }
+            struct VCloser { FILE* f; ~VCloser() { if (f) std::fclose(f); } } vcloser{vf};
+            std::vector<uint8_t> ebuf(expert_blob_bytes_);
+            for (int64_t e = 1; e < g.n_expert; ++e) {
+#if defined(_WIN32)
+                const bool seek_ok = (_fseeki64(vf, (int64_t) e * (int64_t) expert_blob_bytes_, SEEK_SET) == 0);
+#else
+                const bool seek_ok = (fseeko(vf, (off_t) ((uint64_t) e * (uint64_t) expert_blob_bytes_), SEEK_SET) == 0);
+#endif
+                if (!seek_ok ||
+                    std::fread(ebuf.data(), 1, expert_blob_bytes_, vf) != expert_blob_bytes_) {
+                    err = "mtp: failed reading FTQ expert " + std::to_string(e) + " for validation";
+                    return false;
+                }
+                size_t uo = 0, dox = 0;
+                uint8_t eguh[64]{}, edh[64]{};
+                if (!strata::kernels::ftq_parse_expert_blob_offsets(
+                        ebuf.data(), ebuf.size(), uo, dox, eguh, edh, err)) {
+                    err = "mtp: FTQ expert " + std::to_string(e) + ": " + err;
+                    return false;
+                }
+                ftq_moe_class_desc cgu{}, cd{};
+                if (ftq_moe_class_desc_from_header(eguh, &cgu) != FTQ_OK ||
+                    ftq_moe_class_desc_from_header(edh, &cd) != FTQ_OK ||
+                    uo != expert_layout_.up_off || dox != expert_layout_.down_off ||
+                    !ftq_moe_class_equal(&cgu, &ref_gu) ||
+                    !ftq_moe_class_equal(&cd, &ref_d)) {
+                    err = "mtp: FTQ expert " + std::to_string(e) + " differs from expert 0 class";
+                    return false;
+                }
+            }
+            if (!strata::kernels::ftq_cuda_register_moe_table(
+                    experts_, g.n_expert, expert_blob_bytes_,
+                    expert_layout_.up_off, expert_layout_.down_off,
+                    ftq_gu_hdr64_, ftq_d_hdr64_, err)) {
+                return false;
+            }
+        }
+        if (!strata::kernels::ftq_cuda_ensure_routed_workspace(
+                device_, experts_, (int64_t) max_t_, (int64_t) ss.k,
+                g.n_embd, g.n_ff, err)) {
+            return false;
+        }
+    }
+#endif
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
@@ -1297,7 +1402,12 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         owns_draft_head_ = false;
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one
-    if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
+#if defined(STRATA_HAVE_FTQ_CUDA)
+    const bool head_is_ftq = head != nullptr && head->type() == strata::kernels::kGgmlTypeFtq;
+#else
+    const bool head_is_ftq = false;
+#endif
+    if (dhead_ == nullptr && shared == nullptr && !full_head_env() && !head_is_ftq) {
         std::vector<uint8_t> raw;
         bool have_vocab = read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0;
         const bool force_mtp_sub = std::getenv("STRATA_RDNA23_MTP_SUB") != nullptr &&
@@ -1942,6 +2052,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
         }
         g_mp.stamp(9, cs);
+#if defined(STRATA_HAVE_FTQ_CUDA)
+        if (ftq_experts_) {
+            if (!strata::kernels::ftq_cuda_moe_routed_slots(
+                    experts_, ids_, (int64_t) T, (int64_t) K, N, g.n_ff, mixed_, parts_, cs)) {
+                err = "mtp: ftq_cuda_moe_routed_slots failed";
+                return false;
+            }
+        } else
+#endif
 #if defined(STRATA_HAVE_Q4S)
         if (q4s_experts_) {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob_bytes_, grp_ptr_,
@@ -3314,6 +3433,18 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err) {
     carve(real);
     vram_ += count.used;
     bm_max_t_ = cap_m;
+#if defined(STRATA_HAVE_FTQ_CUDA)
+    if (ftq_experts_ && ss_ != nullptr) {
+        if (!strata::kernels::ftq_cuda_ensure_routed_workspace(
+                device_, experts_, (int64_t) cap_m, (int64_t) ss_->k,
+                g_->n_embd, g_->n_ff, err)) {
+            vram_ -= count.used;
+            bm_max_t_ = 0;
+            cleanup();
+            return false;
+        }
+    }
+#endif
     bm_ready_ = true;
     std::fprintf(stderr, "strata mtp: STRATA_BATCH_MTP_FUSED=1 active (chunk_cap=%d, staging %.2f MiB, attn_slots=%s)\n",
                  bm_max_t_, (double) count.used / 1048576.0, bm_attn_scratch_ != nullptr ? "on" : "per-row");
@@ -3571,6 +3702,15 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }
+#if defined(STRATA_HAVE_FTQ_CUDA)
+        if (ftq_experts_) {
+            if (!strata::kernels::ftq_cuda_moe_routed_slots(
+                    experts_, ids_, (int64_t) T, (int64_t) K, N, g.n_ff, mixed_, parts_, cs)) {
+                err = "mtp batch: ftq_cuda_moe_routed_slots failed";
+                return false;
+            }
+        } else
+#endif
         if (native_experts_) {
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);

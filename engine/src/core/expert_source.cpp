@@ -26,6 +26,10 @@
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#if defined(STRATA_HAVE_FTQ)
+#include "ftq/ftq.h"
+#include "strata/kernels/ftq_bridge.hpp"
+#endif
 
 #include <cuda_runtime.h>
 #ifndef _WIN32
@@ -1686,6 +1690,66 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     mapped_bytes_ = want;
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
+#if defined(STRATA_HAVE_FTQ)
+    if (layout.native && strata::kernels::cpu::expert_layout().fmt.size() == (size_t) n_layers_) {
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            auto& fm = strata::kernels::cpu::expert_layout_mut().fmt[(size_t) l];
+            if (fm.gu_type == strata::kernels::kGgmlTypeFtq && fm.d_type == strata::kernels::kGgmlTypeFtq &&
+                fm.up_off == 0) {
+                const size_t bb = (size_t) layer_blob_bytes_[(size_t) l];
+                size_t uo = 0, dox = 0;
+                uint8_t guh[64]{}, dh[64]{};
+                ftq_moe_class_desc ref_gu{}, ref_d{};
+                for (int64_t e = 0; e < n_expert_; ++e) {
+                    const uint64_t off = layer_offsets_[(size_t) l] + (uint64_t) e * (uint64_t) bb;
+                    if (off > mapped_bytes_ || (uint64_t) bb > mapped_bytes_ - off) {
+                        err = "FileExpertSource: FTQ expert blob out of bounds at layer " + std::to_string(l) +
+                              " expert " + std::to_string(e);
+                        close();
+                        return false;
+                    }
+                    const uint8_t* ptr = base_ + (size_t) off;
+                    size_t euo = 0, edox = 0;
+                    uint8_t eguh[64]{}, edh[64]{};
+                    if (!strata::kernels::ftq_parse_expert_blob_offsets(ptr, bb, euo, edox, eguh, edh, err)) {
+                        err = "FileExpertSource: layer " + std::to_string(l) + " expert " + std::to_string(e) + ": " + err;
+                        close();
+                        return false;
+                    }
+                    ftq_moe_class_desc cgu{}, cd{};
+                    if (ftq_moe_class_desc_from_header(eguh, &cgu) != FTQ_OK ||
+                        ftq_moe_class_desc_from_header(edh, &cd) != FTQ_OK ||
+                        cgu.flags != 0u || cd.flags != 0u ||
+                        cgu.rows != (uint32_t) strata::core::kCompiledGeometry.n_ff ||
+                        cgu.cols != (uint32_t) strata::core::kCompiledGeometry.n_embd ||
+                        cd.rows != (uint32_t) strata::core::kCompiledGeometry.n_embd ||
+                        cd.cols != (uint32_t) strata::core::kCompiledGeometry.n_ff) {
+                        err = "FileExpertSource: layer " + std::to_string(l) + " expert " + std::to_string(e) +
+                              " has invalid or dim-mismatched FTQ class";
+                        close();
+                        return false;
+                    }
+                    if (e == 0) {
+                        uo = euo; dox = edox;
+                        ref_gu = cgu; ref_d = cd;
+                        std::memcpy(guh, eguh, 64);
+                        std::memcpy(dh, edh, 64);
+                    } else if (euo != uo || edox != dox ||
+                               !ftq_moe_class_equal(&cgu, &ref_gu) ||
+                               !ftq_moe_class_equal(&cd, &ref_d)) {
+                        err = "FileExpertSource: layer " + std::to_string(l) + " expert " + std::to_string(e) +
+                              " FTQ class differs from expert 0";
+                        close();
+                        return false;
+                    }
+                }
+                fm.up_off = uo;
+                fm.down_off = dox;
+                strata::kernels::ftq_set_layer_meta((int) l, uo, dox, guh, dh);
+            }
+        }
+    }
+#endif
     record_inputs(path, gguf_, layout, false);
     return true;
 }
@@ -1839,7 +1903,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
     role_file_.assign((size_t) (3 * n_layers_), 0);
     for (int64_t l = 0; l < n_layers_; ++l) {
         const auto& fm = lay.fmt[(size_t) l];
-        const uint64_t per[3] = {fm.up_off, fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
+        const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * l + r);
             const std::string path = lay.gguf_file.size() > i && !lay.gguf_file[i].empty() ? dir + lay.gguf_file[i]
@@ -6563,7 +6627,17 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
-            const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+#if defined(STRATA_HAVE_FTQ)
+            const bool is_ftq_layer =
+                (fm.gu_type == strata::kernels::kGgmlTypeFtq && fm.d_type == strata::kernels::kGgmlTypeFtq);
+            uint64_t ftq_per[3] = {0, 0, 0};
+            uint8_t ftq_gu_hdr[64]{};
+            uint8_t ftq_d_hdr[64]{};
+            ftq_moe_class_desc ftq_role_cls[3]{};
+#else
+            const bool is_ftq_layer = false;
+#endif
+            const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
             for (int r = 0; r < 3; ++r) {
                 const std::string path = expert_gguf_file(gguf, lay, l, r);
                 auto& f = files[path];
@@ -6574,7 +6648,6 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
                 // GGUF order: dim 0 is the row (the input), dim 1 the rows, dim 2 the experts
                 const uint64_t cols = (uint64_t) (r < 2 ? fm.n_embd : fm.n_ff);
                 const uint64_t rows = (uint64_t) (r < 2 ? fm.n_ff : fm.n_embd);
-                const uint64_t bytes = per[r] * (uint64_t) lay.n_expert;
                 const uint64_t payload = f->file_size() - f->data_start();
                 std::string why;
                 if (t == nullptr) why = "is not in it";
@@ -6584,19 +6657,80 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
                          t->shape[2] != (uint64_t) lay.n_expert)
                     why = "is not [" + std::to_string(cols) + ", " + std::to_string(rows) + ", " +
                           std::to_string(lay.n_expert) + "]";
-                else if (strata::tensor_payload_bytes(*t) != bytes)
-                    why = "is not " + std::to_string(per[r]) + " B per expert";
-                else if (f->data_start() + t->offset != lay.gguf_off[(size_t) (3 * l + r)])
-                    why = "starts at byte " + std::to_string(f->data_start() + t->offset) + ", the pack says " +
-                          std::to_string(lay.gguf_off[(size_t) (3 * l + r)]);
-                else if (t->offset > payload || bytes > payload - t->offset)
-                    why = "runs past the end of the file (a truncated shard?)";
+                else if (is_ftq_layer) {
+#if defined(STRATA_HAVE_FTQ)
+                    const uint64_t tb = f->tensor_bytes(*t);
+                    if (lay.n_expert <= 0 || tb % (uint64_t) lay.n_expert != 0 ||
+                        tb / (uint64_t) lay.n_expert < 64) {
+                        why = "has invalid FTQ expert slice size";
+                    } else {
+                        ftq_per[r] = tb / (uint64_t) lay.n_expert;
+                        const uint64_t bytes = tb;
+                        if (f->data_start() + t->offset != lay.gguf_off[(size_t) (3 * l + r)])
+                            why = "starts at byte " + std::to_string(f->data_start() + t->offset) + ", the pack says " +
+                                  std::to_string(lay.gguf_off[(size_t) (3 * l + r)]);
+                        else if (t->offset > payload || bytes > payload - t->offset)
+                            why = "runs past the end of the file (a truncated shard?)";
+                        else {
+                            const uint8_t* p_base = f->tensor_data(*t);
+                            const uint64_t slice_b = ftq_per[r];
+                            ftq_reader rd{};
+                            ftq_reader_init_mem(&rd, p_base, tb);
+                            ftq_span_info si{};
+                            std::vector<uint8_t> role_hdrs((size_t) lay.n_expert * 64u);
+                            if (ftq_inspect_span(&rd, 0ull, (uint32_t) lay.n_expert, 0u, 0u, 0ull,
+                                                 FTQ_INSPECT_DEFAULT, &si, nullptr, 0u,
+                                                 role_hdrs.data(), (uint64_t) role_hdrs.size()) != FTQ_OK ||
+                                si.total_bytes != tb || !si.is_uniform_class ||
+                                !si.is_uniform_stride || si.uniform_stride != slice_b ||
+                                si.common_class.flags != 0u ||
+                                si.common_class.rows != (uint32_t) rows ||
+                                si.common_class.cols != (uint32_t) cols) {
+                                why = "has non-uniform, mismatched, or corrupt FTQ slices (expected uniform " +
+                                      std::to_string(slice_b) + " B, flags == 0)";
+                            } else {
+                                ftq_role_cls[r] = si.common_class;
+                                if (r == 1) std::memcpy(ftq_gu_hdr, p_base, 64);
+                                else if (r == 2) std::memcpy(ftq_d_hdr, p_base, 64);
+                            }
+                        }
+                    }
+#endif
+                } else {
+                    const uint64_t bytes = per[r] * (uint64_t) lay.n_expert;
+                    if (strata::tensor_payload_bytes(*t) != bytes)
+                        why = "is not " + std::to_string(per[r]) + " B per expert";
+                    else if (f->data_start() + t->offset != lay.gguf_off[(size_t) (3 * l + r)])
+                        why = "starts at byte " + std::to_string(f->data_start() + t->offset) + ", the pack says " +
+                              std::to_string(lay.gguf_off[(size_t) (3 * l + r)]);
+                    else if (t->offset > payload || bytes > payload - t->offset)
+                        why = "runs past the end of the file (a truncated shard?)";
+                }
                 if (!why.empty()) {
                     err = "the pack's native_experts.txt does not match the model: " + name + " in " + path + " " +
                           why + " - repack with tools/iq_pack.py from this model's shards";
                     return false;
                 }
             }
+#if defined(STRATA_HAVE_FTQ)
+            if (is_ftq_layer) {
+                if (ftq_per[0] != ftq_per[1] || !ftq_moe_class_equal(&ftq_role_cls[0], &ftq_role_cls[1])) {
+                    err = "the pack's native_experts.txt FTQ layer " + std::to_string(l) +
+                          " gate/up classes do not match";
+                    return false;
+                }
+                if (ftq_per[0] + ftq_per[1] + ftq_per[2] != blob) {
+                    err = "the pack's native_experts.txt FTQ layer " + std::to_string(l) + " blob is " +
+                          std::to_string(blob) + " B, but GGUF role slices sum to " +
+                          std::to_string(ftq_per[0] + ftq_per[1] + ftq_per[2]);
+                    return false;
+                }
+                auto& mut_fm = strata::kernels::cpu::expert_layout_mut().fmt[(size_t) l];
+                mut_fm.up_off = (size_t) ftq_per[0];
+                mut_fm.down_off = (size_t) (ftq_per[0] + ftq_per[1]);
+                strata::kernels::ftq_set_layer_meta((int) l, mut_fm.up_off, mut_fm.down_off, ftq_gu_hdr, ftq_d_hdr);
+            }
+#endif
         }
         return true;
     } catch (const std::exception& e) {
@@ -6634,7 +6768,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         uint64_t max_chunk = 0;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
-            max_chunk = std::max<uint64_t>(max_chunk, std::max<uint64_t>(fm.up_off, lay.bytes[(size_t) l] - fm.down_off) * 16);
+            max_chunk = std::max<uint64_t>(max_chunk, std::max<uint64_t>(std::max<uint64_t>(fm.up_off, fm.down_off - fm.up_off), lay.bytes[(size_t) l] - fm.down_off) * 16);
         }
         std::mutex err_mu;
         std::string err;
@@ -6656,7 +6790,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 wait_ready(l);
                 const auto& fm = lay.fmt[(size_t) l];
                 const uint64_t blob = lay.bytes[(size_t) l];
-                const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+                const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
                 const uint64_t at[3] = {0, fm.up_off, fm.down_off};
                 for (int r = 0; r < 3 && !bad; ++r) {
                     // the handle is kept while consecutive roles share a file (every layer of a v3 pack)
@@ -6735,7 +6869,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             wait_ready(l);
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
-            const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+            const uint64_t per[3] = {fm.up_off, fm.down_off - fm.up_off, blob - fm.down_off};
             const uint64_t at[3] = {0, fm.up_off, fm.down_off};
             for (int r = 0; r < 3; ++r) {
                 // the handle is kept while consecutive roles share a file (every layer of a v3 pack)
@@ -6818,6 +6952,64 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             err = buf;
             return false;
         }
+#if defined(STRATA_HAVE_FTQ)
+        if (lay.native && strata::kernels::cpu::expert_layout().fmt.size() == (size_t) n_layers) {
+            std::vector<uint8_t> tmp;
+            for (int64_t l = 0; l < n_layers; ++l) {
+                auto& fm = strata::kernels::cpu::expert_layout_mut().fmt[(size_t) l];
+                if (fm.gu_type == strata::kernels::kGgmlTypeFtq && fm.d_type == strata::kernels::kGgmlTypeFtq &&
+                    fm.up_off == 0) {
+                    const size_t bb = (size_t) lay.blob_bytes(l);
+                    tmp.resize(bb);
+                    size_t uo = 0, dox = 0;
+                    uint8_t guh[64]{}, dh[64]{};
+                    ftq_moe_class_desc ref_gu{}, ref_d{};
+                    for (int64_t e = 0; e < n_expert; ++e) {
+                        f.seekg((std::streamoff) lay.blob_offset(l, e), std::ios::beg);
+                        if (!f.read(reinterpret_cast<char*>(tmp.data()), (std::streamsize) bb)) {
+                            err = "ArenaExpertSource: short read inspecting FTQ layer " + std::to_string(l) +
+                                  " expert " + std::to_string(e);
+                            return false;
+                        }
+                        size_t euo = 0, edox = 0;
+                        uint8_t eguh[64]{}, edh[64]{};
+                        if (!strata::kernels::ftq_parse_expert_blob_offsets(tmp.data(), bb, euo, edox, eguh, edh, err)) {
+                            err = "ArenaExpertSource: layer " + std::to_string(l) + " expert " +
+                                  std::to_string(e) + ": " + err;
+                            return false;
+                        }
+                        ftq_moe_class_desc cgu{}, cd{};
+                        if (ftq_moe_class_desc_from_header(eguh, &cgu) != FTQ_OK ||
+                            ftq_moe_class_desc_from_header(edh, &cd) != FTQ_OK ||
+                            cgu.flags != 0u || cd.flags != 0u ||
+                            cgu.rows != (uint32_t) strata::core::kCompiledGeometry.n_ff ||
+                            cgu.cols != (uint32_t) strata::core::kCompiledGeometry.n_embd ||
+                            cd.rows != (uint32_t) strata::core::kCompiledGeometry.n_embd ||
+                            cd.cols != (uint32_t) strata::core::kCompiledGeometry.n_ff) {
+                            err = "ArenaExpertSource: layer " + std::to_string(l) + " expert " +
+                                  std::to_string(e) + " has invalid or dim-mismatched FTQ class";
+                            return false;
+                        }
+                        if (e == 0) {
+                            uo = euo; dox = edox;
+                            ref_gu = cgu; ref_d = cd;
+                            std::memcpy(guh, eguh, 64);
+                            std::memcpy(dh, edh, 64);
+                        } else if (euo != uo || edox != dox ||
+                                   !ftq_moe_class_equal(&cgu, &ref_gu) ||
+                                   !ftq_moe_class_equal(&cd, &ref_d)) {
+                            err = "ArenaExpertSource: layer " + std::to_string(l) + " expert " +
+                                  std::to_string(e) + " FTQ class differs from expert 0";
+                            return false;
+                        }
+                    }
+                    fm.up_off = uo;
+                    fm.down_off = dox;
+                    strata::kernels::ftq_set_layer_meta((int) l, uo, dox, guh, dh);
+                }
+            }
+        }
+#endif
     }
 
     // STRATA_ARENA_MMAP=1 (a small-RAM machine whose GPUs hold most experts): the arena is the pack's experts.bin

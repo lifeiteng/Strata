@@ -193,9 +193,49 @@ class GGUFReader:
             for d in dims:
                 n_elems *= int(d)
             np_dims = tuple(reversed(dims))
+            start = self.data_offset + offset
+            if ggml_type == _Q.FTQ:
+                n_slices = int(dims[2]) if len(dims) >= 3 else 1
+                cur = start
+                total = 0
+                _lut_sz = (2048, 1024, 4096, 2048)
+                for _ in range(n_slices):
+                    if cur + 64 > self._size:
+                        raise ValueError(f"FTQ tensor {name} header truncated")
+                    magic, fver = struct.unpack_from("<II", self._buf, cur)
+                    ssz, abi, rows, cols, flags, rq3, lk, sk = struct.unpack_from("<IIIIIHBB", self._buf, cur + 8)
+                    pl_b, sc_b, _crc, has_lut = struct.unpack_from("<QQII", self._buf, cur + 40)
+                    if (magic != 0x31515446 or fver != 1 or ssz != 32 or abi != 1 or rows == 0 or cols == 0 or
+                        (not (flags & 4) and (rq3 < 8 or rq3 > 64)) or lk > 3 or sk > 1 or (has_lut & ~1) or
+                        bool(flags & 8) != bool(has_lut)):
+                        raise ValueError(f"FTQ tensor {name} has invalid FTQ1 header")
+                    rm = 1 if (flags & 16) else (128 if (flags & 2) else 16)
+                    cm = 128 if (flags & (1 | 16)) else 16
+                    pr = ((rows + rm - 1) // rm) * rm
+                    pc = ((cols + cm - 1) // cm) * cm
+                    b = 64
+                    b = (b + pl_b + 15) & ~15
+                    b = (b + sc_b + 15) & ~15
+                    if has_lut:
+                        b = (b + _lut_sz[lk] + 15) & ~15
+                    if flags & 1:
+                        b = (b + (pc // 8) + 15) & ~15
+                    if flags & 2:
+                        b = (b + (pr // 8) + 15) & ~15
+                    if flags & 4:
+                        b = (b + (pr // 16) * 16 + 15) & ~15
+                    if cur + b > self._size:
+                        raise ValueError(f"FTQ tensor {name} overflows file")
+                    cur += b
+                    total += b
+                n_bytes = total
+                nbytes = total
+                data = self.data[start:start + total].view(dtype=np.uint8)
+                self.tensors.append(ReaderTensor(name, ggml_type, np.array(dims, dtype=np.uint64), n_elems, n_bytes, start, data,
+                                                 ReaderField(info_at, name, [], None)))
+                continue
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
             n_bytes = n_elems * type_size // block_size
-            start = self.data_offset + offset
             if ggml_type in _NP_DATA:
                 item_count, item_type = n_elems, _NP_DATA[ggml_type]
             else:

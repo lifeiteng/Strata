@@ -114,6 +114,9 @@ def dequantize(raw: np.ndarray, type_name: str) -> np.ndarray:
         return raw.view(np.float16).astype(np.float32)
     if type_name == "BF16":
         return (raw.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+    if type_name == "FTQ":
+        import strata_quants
+        return strata_quants.dequantize(raw, "FTQ")
     from _paths import gguf_lib
     gguf = gguf_lib()
     return gguf.quants.dequantize(raw, gguf.GGMLQuantizationType[type_name]).astype(np.float32).reshape(-1)
@@ -123,7 +126,11 @@ def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
     from _paths import gguf_lib
     gguf = gguf_lib()
     Q, quants = gguf.GGMLQuantizationType, gguf.quants
-    values = quants.dequantize(raw, Q[type_name])
+    if type_name == "FTQ":
+        import strata_quants
+        values = strata_quants.dequantize(raw, "FTQ")
+    else:
+        values = quants.dequantize(raw, Q[type_name])
     if not np.isfinite(values).all():
         raise ValueError("cannot convert non-finite weights to BF16")
     # ggml's round-to-nearest-even conversion, including correct halfway rounding.
@@ -283,10 +290,17 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
         print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
               "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
         return 1
+    meta0 = model.files[0].metadata
+    n_mtp = int(meta0.get("qwen4exp.nextn_predict_layers", 0) or 0)
+    trunk = int(meta0["qwen4exp.block_count"]) - n_mtp if n_mtp > 0 and "qwen4exp.block_count" in meta0 else None
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
+        if trunk is not None:
+            bm = re.match(r"^blk\.(\d+)\.", name)
+            if (bm and int(bm.group(1)) >= trunk) or name.startswith("nextn."):
+                continue
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
             return 1

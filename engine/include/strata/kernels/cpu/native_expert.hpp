@@ -24,9 +24,8 @@ constexpr size_t native_act_bytes_for(int64_t n) {
     const size_t q8k = (size_t) (n / 256) * 292, q81 = (size_t) (n / 32) * 36;
     return q8k > q81 ? q8k : q81;
 }
-#if defined(STRATA_HAVE_Q4S)
-/// The builds that run Qwen4 .strata experts on the pool (STRATA_HAVE_Q4S: the q4_lite shape of the CUDA / HIP / SYCL
-/// engines): a Q4S layer's activation is the FWHT-128-rotated input as float32, n * 4 bytes (2048 values: 8192).
+#if defined(STRATA_HAVE_Q4S) || defined(STRATA_HAVE_FTQ)
+/// The builds that run Qwen4 .strata or FTQ experts on the pool: activation is float32, n * 4 bytes.
 constexpr size_t native_act_bytes_q4s(int64_t n) {
     const size_t q = native_act_bytes_for(n), f32 = (size_t) n * sizeof(float);
     return f32 > q ? f32 : q;
@@ -73,6 +72,7 @@ struct NativeFmt {
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;
+inline constexpr int kNativeTypeFtq = 202;
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;

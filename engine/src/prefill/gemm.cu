@@ -1,5 +1,8 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+#include "strata/kernels/ftq_bridge.hpp"
+#endif
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
@@ -1742,6 +1745,16 @@ __global__ void f16_to_bf16_inplace_r9700_kernel(uint16_t* __restrict__ p, int64
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx, const uint16_t* X_bf16) {
+#if defined(STRATA_HAVE_FTQ_CUDA) && !defined(__HIPCC__)
+    if (ggml_type == strata::kernels::kGgmlTypeFtq) {
+        (void) X_bf16;
+        if (!strata::kernels::ftq_cuda_gemm_from_f16(W_blocks, X, Y, T, N, K, ldy, beta, ldx, stream_)) {
+            std::fprintf(stderr, "Gemm::native: ftq_cuda_gemm_from_f16 failed\n");
+            std::abort();
+        }
+        return;
+    }
+#endif
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory

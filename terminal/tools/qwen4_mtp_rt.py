@@ -28,6 +28,7 @@ if sys.platform == "win32":
 
 import argparse
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -120,6 +121,82 @@ def build_mtp_rt(src_gguf: Path, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
         mm = getattr(getattr(r, "data", None), "_mmap", None)
         if mm is not None:
             mm.close()
+
+
+def _split_ftq_experts(data, n_expert: int, *, require_uniform: bool = False) -> list[np.ndarray]:
+    """Split concatenated FTQ1 expert blobs into `n_expert` exact byte slices by header boundaries."""
+    raw = np.ascontiguousarray(data).view(np.uint8).reshape(-1)
+    buf = memoryview(raw)
+    total = len(buf)
+    cur = 0
+    slices: list[np.ndarray] = []
+    ref_class: tuple[int, ...] | None = None
+    _lut_sz = (2048, 1024, 4096, 2048)
+    for idx in range(n_expert):
+        if cur + 64 > total:
+            raise ValueError(f"FTQ expert {idx} header truncated at byte {cur} of {total}")
+        magic, fver = struct.unpack_from("<II", buf, cur)
+        ssz, abi, rows, cols, flags, rq3, lk, sk = struct.unpack_from("<IIIIIHBB", buf, cur + 8)
+        pl_b, sc_b, _crc, has_lut = struct.unpack_from("<QQII", buf, cur + 40)
+        if (magic != 0x31515446 or fver != 1 or ssz != 32 or abi != 1 or rows == 0 or cols == 0 or
+            (flags & ~0x1f) or (not (flags & 4) and (rq3 < 8 or rq3 > 64)) or lk > 3 or sk > 1 or
+            (has_lut & ~1) or bool(flags & 8) != bool(has_lut) or
+            ((flags & 16) and (flags & (2 | 4)))):
+            raise ValueError(f"FTQ expert {idx} has invalid FTQ1 header")
+        rm = 1 if (flags & 16) else (128 if (flags & 2) else 16)
+        cm = 128 if (flags & (1 | 16)) else 16
+        pr = ((rows + rm - 1) // rm) * rm
+        pc = ((cols + cm - 1) // cm) * cm
+        b = 64
+        b = (b + pl_b + 15) & ~15
+        b = (b + sc_b + 15) & ~15
+        if has_lut:
+            b = (b + _lut_sz[lk] + 15) & ~15
+        if flags & 1:
+            b = (b + (pc // 8) + 15) & ~15
+        if flags & 2:
+            b = (b + (pr // 8) + 15) & ~15
+        if flags & 4:
+            b = (b + (pr // 16) * 16 + 15) & ~15
+        if cur + b > total:
+            raise ValueError(f"FTQ expert {idx} overflows tensor ({cur + b} > {total})")
+        cls_key = (rows, cols, flags, rq3, lk, sk, b)
+        if require_uniform:
+            if flags != 0:
+                raise ValueError(f"FTQ native expert {idx} requires flags == 0, got {flags}")
+            if ref_class is None:
+                ref_class = cls_key
+            elif cls_key != ref_class:
+                raise ValueError(f"FTQ expert {idx} class {cls_key} differs from expert 0 {ref_class}")
+        slices.append(raw[cur:cur + b])
+        cur += b
+    if cur != total:
+        raise ValueError(f"FTQ expert tensor has {total - cur} trailing bytes after {n_expert} experts")
+    return slices
+
+
+def _ftq_expert_class(blob) -> tuple[int, int, int, int, int, int, int]:
+    hdr = memoryview(blob)[:64]
+    rows, cols, flags, rq3, lk, sk = struct.unpack_from("<IIIIII", hdr, 8)
+    return (int(rows), int(cols), int(flags), int(rq3), int(lk), int(sk), int(len(blob)))
+
+
+def _validate_ftq_expert_triplet(
+    gate_t, up_t, down_t, NE: int, N: int, FF: int, *, require_uniform: bool = True
+) -> tuple[list[memoryview], list[memoryview], list[memoryview]]:
+    g_raw = _split_ftq_experts(gate_t.data, NE, require_uniform=require_uniform)
+    u_raw = _split_ftq_experts(up_t.data, NE, require_uniform=require_uniform)
+    d_raw = _split_ftq_experts(down_t.data, NE, require_uniform=require_uniform)
+    g_cls = _ftq_expert_class(g_raw[0])
+    u_cls = _ftq_expert_class(u_raw[0])
+    d_cls = _ftq_expert_class(d_raw[0])
+    if g_cls != u_cls:
+        raise ValueError(f"FTQ gate/up expert class mismatch: gate={g_cls}, up={u_cls}")
+    if (g_cls[0], g_cls[1]) != (FF, N):
+        raise ValueError(f"FTQ gate/up expert logical shape {(g_cls[0], g_cls[1])} != {(FF, N)}")
+    if (d_cls[0], d_cls[1]) != (N, FF):
+        raise ValueError(f"FTQ down expert logical shape {(d_cls[0], d_cls[1])} != {(N, FF)}")
+    return g_raw, u_raw, d_raw
 
 
 def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> dict:
@@ -251,20 +328,33 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
     src_u_type = int(up_t.tensor_type)
     src_d_type = int(down_t.tensor_type)
 
-    if experts_fmt == "native":
+    if experts_fmt in ("native", "ftq"):
         if src_g_type != src_u_type:
             raise ValueError(f"native experts require gate_type == up_type, got {src_g_type} vs {src_u_type}")
+        if experts_fmt == "ftq" and src_g_type != 202:
+            raise ValueError(f"--experts ftq requires type 202 FTQ source experts, got {src_g_type}")
         gu_type, d_type = src_g_type, src_d_type
         gu_enum = gguf.GGMLQuantizationType(gu_type)
         d_enum = gguf.GGMLQuantizationType(d_type)
-        gu_blk, gu_bsz = gguf.GGML_QUANT_SIZES[gu_enum]
-        d_blk, d_bsz = gguf.GGML_QUANT_SIZES[d_enum]
-        gu_row = (N // gu_blk) * gu_bsz
-        d_row = (FF // d_blk) * d_bsz
-        blob_bytes = 2 * FF * gu_row + N * d_row
-        g_raw = np.asarray(gate_t.data).view(np.uint8).reshape(NE, FF * gu_row)
-        u_raw = np.asarray(up_t.data).view(np.uint8).reshape(NE, FF * gu_row)
-        d_raw = np.asarray(down_t.data).view(np.uint8).reshape(NE, N * d_row)
+        if gu_type == 202 or d_type == 202:
+            if gu_type != 202 or d_type != 202 or src_u_type != 202:
+                raise ValueError(f"FTQ MTP requires gate/up/down all type 202, got {src_g_type}/{src_u_type}/{src_d_type}")
+            g_raw, u_raw, d_raw = _validate_ftq_expert_triplet(
+                gate_t, up_t, down_t, NE, N, FF, require_uniform=True
+            )
+            per_g = len(g_raw[0])
+            per_u = len(u_raw[0])
+            per_d = len(d_raw[0])
+            blob_bytes = per_g + per_u + per_d
+        else:
+            gu_blk, gu_bsz = gguf.GGML_QUANT_SIZES[gu_enum]
+            d_blk, d_bsz = gguf.GGML_QUANT_SIZES[d_enum]
+            gu_row = (N // gu_blk) * gu_bsz
+            d_row = (FF // d_blk) * d_bsz
+            blob_bytes = 2 * FF * gu_row + N * d_row
+            g_raw = np.asarray(gate_t.data).view(np.uint8).reshape(NE, FF * gu_row)
+            u_raw = np.asarray(up_t.data).view(np.uint8).reshape(NE, FF * gu_row)
+            d_raw = np.asarray(down_t.data).view(np.uint8).reshape(NE, N * d_row)
         with open(out_dir / "experts.bin", "wb") as f:
             for e in range(NE):
                 blob = g_raw[e].tobytes() + u_raw[e].tobytes() + d_raw[e].tobytes()
@@ -285,9 +375,16 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
         g_name = gguf.GGMLQuantizationType(src_g_type).name
         u_name = gguf.GGMLQuantizationType(src_u_type).name
         d_name = gguf.GGMLQuantizationType(src_d_type).name
-        g_src = np.asarray(gate_t.data)
-        u_src = np.asarray(up_t.data)
-        d_src = np.asarray(down_t.data)
+
+        def _expert_slices(t_obj, t_id: int):
+            arr = np.asarray(t_obj.data)
+            if t_id == 202:
+                return _split_ftq_experts(arr, NE, require_uniform=False)
+            return arr
+
+        g_src = _expert_slices(gate_t, src_g_type)
+        u_src = _expert_slices(up_t, src_u_type)
+        d_src = _expert_slices(down_t, src_d_type)
         with open(out_dir / "experts.bin", "wb") as f:
             for e in range(NE):
                 ge = g_src[e].astype(np.float32, copy=False) if g_name == "F32" else quants.dequantize(g_src[e], g_name)
@@ -326,6 +423,146 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
     }
 
 
+
+
+def write_metal_gguf(src_gguf: Path, out_gguf: Path) -> dict:
+    """Write standalone Metal MTP GGUF referencing native FTQ experts in `src_gguf`."""
+    try:
+        same = src_gguf.resolve() == out_gguf.resolve() or (out_gguf.exists() and os.path.samefile(src_gguf, out_gguf))
+    except OSError:
+        same = src_gguf.resolve() == out_gguf.resolve()
+    if same:
+        raise ValueError(f"refusing to overwrite source GGUF: {out_gguf}")
+    r = gguf.GGUFReader(str(src_gguf))
+    try:
+        meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
+        if meta.get("general.architecture") != "qwen4exp":
+            raise ValueError(f"expected general.architecture='qwen4exp', got {meta.get('general.architecture')!r}")
+        p = "qwen4exp."
+        block_count = int(meta[p + "block_count"])
+        n_mtp = int(meta.get(p + "nextn_predict_layers", 0) or 0)
+        if n_mtp < 1:
+            raise ValueError(f"GGUF has no in-file MTP block (nextn_predict_layers={n_mtp})")
+        trunk = block_count - n_mtp
+        b = f"blk.{trunk}."
+
+        N = int(meta[p + "embedding_length"])
+        FF = int(meta[p + "expert_feed_forward_length"])
+        FF_SH = int(meta.get(p + "expert_shared_feed_forward_length") or FF)
+        NE = int(meta[p + "expert_count"])
+        HC = int(meta[p + "hyper_connection.count"])
+        LR = int(meta[p + "hyper_connection.low_rank"])
+        NH = int(meta[p + "attention.head_count"])
+        NKV = int(meta[p + "attention.head_count_kv"])
+        HD = int(meta[p + "attention.key_length"])
+        HC_DIM = HC * N
+        tens = {t.name: t for t in r.tensors}
+
+        def req(suffix: str):
+            full = b + suffix
+            if full not in tens:
+                raise KeyError(f"missing required MTP tensor: {full}")
+            return tens[full]
+
+        gate_t = req("ffn_gate_exps.weight")
+        up_t = req("ffn_up_exps.weight")
+        down_t = req("ffn_down_exps.weight")
+        g_ty, u_ty, d_ty = int(gate_t.tensor_type), int(up_t.tensor_type), int(down_t.tensor_type)
+        if g_ty != 202 or u_ty != 202 or d_ty != 202:
+            raise ValueError(
+                f"write_metal_gguf requires FTQ type 202 routed experts at {b}, got gate/up/down={g_ty}/{u_ty}/{d_ty}"
+            )
+        _validate_ftq_expert_triplet(gate_t, up_t, down_t, NE, N, FF, require_uniform=True)
+
+        gguf.GGUFWriter.ggml_pad = staticmethod(lambda x, n: ((int(x) + n - 1) // n) * n)
+        out_gguf.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = out_gguf.with_name(f".tmp.{out_gguf.name}.{os.getpid()}")
+        w = gguf.GGUFWriter(str(tmp_out), arch="qwen4exp")
+        w.data_alignment = 16384
+        w.add_key_value("general.alignment", 16384, gguf.GGUFValueType.UINT32)
+        w.add_key_value("qwen4exp.ftq_mtp_source", src_gguf.name, gguf.GGUFValueType.STRING)
+        w.add_key_value("qwen4exp.ftq_mtp_layer", b, gguf.GGUFValueType.STRING)
+        w.add_key_value("qwen4exp.mtp_norms_folded", "1", gguf.GGUFValueType.STRING)
+
+        keep = []
+        n_t = 0
+
+        def add_f32(dst_name: str, suffix: str, shape: tuple[int, ...]) -> None:
+            nonlocal n_t
+            arr = np.ascontiguousarray(_dequant_f32(req(suffix), shape), dtype=np.float32)
+            keep.append(arr)
+            w.add_tensor(dst_name, arr)
+            n_t += 1
+
+        def add_bf16_arr(dst_name: str, arr_f32: np.ndarray) -> None:
+            nonlocal n_t
+            raw = quants.quantize(np.ascontiguousarray(arr_f32, dtype=np.float32), "BF16")
+            shp = arr_f32.shape[:-1] + (arr_f32.shape[-1] * 2,) if len(arr_f32.shape) > 1 else arr_f32.shape
+            raw_u8 = np.ascontiguousarray(raw).view(np.uint8).reshape(shp)
+            keep.append(raw_u8)
+            w.add_tensor(dst_name, raw_u8, raw_dtype=gguf.GGMLQuantizationType.BF16)
+            n_t += 1
+
+        def add_bf16(dst_name: str, suffix: str, shape: tuple[int, ...]) -> None:
+            add_bf16_arr(dst_name, _dequant_f32(req(suffix), shape))
+
+        def add_hc_pair(dst_prefix: str, src_prefix: str) -> None:
+            merged = b + f"{src_prefix}_down_inject.weight"
+            if merged in tens:
+                arr = _dequant_f32(tens[merged], (LR + HC, HC_DIM))
+                down, inj = arr[:LR, :], arr[LR:LR + HC, :]
+            else:
+                down = _dequant_f32(req(f"{src_prefix}_down.weight"), (LR, HC_DIM))
+                inj = _dequant_f32(req(f"{src_prefix}_inject.weight"), (HC, HC_DIM))
+            up = _dequant_f32(req(f"{src_prefix}_up.weight"), (HC_DIM, LR))
+            add_bf16_arr(f"{dst_prefix}.input_mix_weight_down.weight", down)
+            add_bf16_arr(f"{dst_prefix}.block_inject_weight.weight", inj)
+            add_bf16_arr(f"{dst_prefix}.input_mix_weight_up.weight", up)
+
+        add_f32("mtp.pre_fc_norm_embedding.weight", "nextn.enorm.weight", (N,))
+        add_f32("mtp.pre_fc_norm_hidden.weight", "nextn.hnorm.weight", (HC_DIM,))
+        eh = _dequant_f32(req("nextn.eh_proj.weight"), (N, 2 * N))
+        add_bf16_arr("mtp.fc_embedding.weight", eh[:, :N])
+        add_bf16_arr("mtp.fc_hidden.weight", eh[:, N:])
+
+        add_f32("mtp.layers.0.attn_hyper_connection.hc_norm.weight", "hc_attn_norm.weight", (HC_DIM,))
+        add_hc_pair("mtp.layers.0.attn_hyper_connection", "hc_attn")
+        add_bf16("mtp.layers.0.self_attn.q_proj.weight", "attn_q.weight", (NH * 2 * HD, N))
+        add_bf16("mtp.layers.0.self_attn.k_proj.weight", "attn_k.weight", (NKV * HD, N))
+        add_bf16("mtp.layers.0.self_attn.v_proj.weight", "attn_v.weight", (NKV * HD, N))
+        add_bf16("mtp.layers.0.self_attn.o_proj.weight", "attn_output.weight", (N, NH * HD))
+        add_f32("mtp.layers.0.self_attn.q_norm.weight", "attn_q_norm.weight", (HD,))
+        add_f32("mtp.layers.0.self_attn.k_norm.weight", "attn_k_norm.weight", (HD,))
+
+        q_idx = _dequant_f32(req("indexer.q_proj.weight"), (int(req("indexer.q_proj.weight").shape[1]), N))
+        k_idx = _dequant_f32(req("indexer.k_proj.weight"), (int(req("indexer.k_proj.weight").shape[1]), N))
+        add_bf16_arr("mtp.layers.0.self_attn.indexer.index_qk_proj.weight", np.vstack([q_idx, k_idx]))
+        idx_dim = int(req("indexer.q_norm.weight").shape[0])
+        add_f32("mtp.layers.0.self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight", (idx_dim,))
+        add_f32("mtp.layers.0.self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight", (idx_dim,))
+
+        add_f32("mtp.layers.0.mlp_hyper_connection.hc_norm.weight", "hc_ffn_norm.weight", (HC_DIM,))
+        add_hc_pair("mtp.layers.0.mlp_hyper_connection", "hc_ffn")
+        add_bf16("mtp.layers.0.mlp.gate.weight", "ffn_gate_inp.weight", (NE, N))
+        add_bf16("mtp.layers.0.mlp.shared_expert_gate.weight", "ffn_gate_inp_shexp.weight", (1, N))
+        add_bf16("mtp.layers.0.mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight", (FF_SH, N))
+        add_bf16("mtp.layers.0.mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight", (FF_SH, N))
+        add_bf16("mtp.layers.0.mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight", (N, FF_SH))
+
+        add_f32("mtp.hyper_connection_mixer.hc_norm.weight", "nextn.hc_head_norm.weight", (HC_DIM,))
+        add_bf16("mtp.hyper_connection_mixer.input_mix_weight_down.weight", "nextn.hc_head_down.weight", (LR, HC_DIM))
+        add_bf16("mtp.hyper_connection_mixer.input_mix_weight_up.weight", "nextn.hc_head_up.weight", (HC_DIM, LR))
+
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+        os.replace(tmp_out, out_gguf)
+        return {"trunk": trunk, "path": str(out_gguf), "tensors": n_t}
+    finally:
+        mm = getattr(getattr(r, "data", None), "_mmap", None)
+        if mm is not None:
+            mm.close()
 
 
 def _load_safetensors_header(f) -> tuple[dict, int]:
@@ -538,12 +775,12 @@ def main(argv: list[str] | None = None) -> int:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--gguf", help="Qwen4 MTP sidecar GGUF or model shard 1 containing blk.<trunk>.*")
     src.add_argument("--safetensors", help="HuggingFace Qwen4 MTP safetensors checkpoint (e.g. CodeMTP mtp-coding-head.safetensors)")
-    ap.add_argument("--out", required=True, help="Output runtime directory for --mtp")
+    ap.add_argument("--out", help="Output runtime directory for --mtp")
     ap.add_argument(
         "--experts",
-        choices=("native", "iq4_nl", "q4_0", "q8_0"),
+        choices=("native", "ftq", "iq4_nl", "q4_0", "q8_0"),
         default="iq4_nl",
-        help="Routed expert storage format for experts.bin (default: iq4_nl; use q8_0 for lossless HF safetensors)",
+        help="Routed expert storage format for experts.bin (default: iq4_nl; use native/ftq for FTQ GGUF or q8_0 for lossless HF safetensors)",
     )
     ap.add_argument(
         "--norm-offset",
@@ -551,7 +788,20 @@ def main(argv: list[str] | None = None) -> int:
         default=1.0,
         help="RMSNorm weight offset added for --safetensors inputs (default: 1.0 for Qwen4/Gemma zero-centered norms)",
     )
+    ap.add_argument(
+        "--metal-gguf",
+        help="Optional output GGUF path for Metal MTP (writes dense mtp.* tensors and references native FTQ blk.<trunk> experts in --gguf)",
+    )
     a = ap.parse_args(argv)
+    if not a.out and not a.metal_gguf:
+        ap.error("at least one of --out or --metal-gguf is required")
+    if a.metal_gguf:
+        if not a.gguf:
+            ap.error("--metal-gguf requires --gguf")
+        minfo = write_metal_gguf(Path(a.gguf), Path(a.metal_gguf))
+        print(f"wrote {minfo['path']}: blk.{minfo['trunk']} Metal FTQ MTP GGUF ({minfo['tensors']} tensors)")
+        if not a.out:
+            return 0
     if a.safetensors:
         info = build_mtp_rt_from_safetensors(
             Path(a.safetensors),

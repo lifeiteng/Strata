@@ -32,6 +32,8 @@ int gu_qk(int t) {
         default: return 0;
     }
 }
+constexpr int kFtqType = 202;
+
 int d_qk(int t) {
     switch (t) {
         case 23: return 256;
@@ -46,7 +48,12 @@ int d_qk(int t) {
 }  // namespace
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
-bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30; }
+bool embed_type_supported(int t) noexcept {
+#if defined(STRATA_HAVE_FTQ)
+    if (t == kFtqType) return true;
+#endif
+    return is_iq(t) || t == 30;
+}
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
@@ -81,6 +88,9 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+#if defined(STRATA_HAVE_FTQ)
+    if (gu_type == kFtqType && d_type == kFtqType) return n_embd > 0 && n_ff > 0;
+#endif
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     return qg > 0 && qd > 0 && (is_iq(gu_type) || is_tq(gu_type) || expert_only(gu_type)) &&
            (is_iq(d_type) || is_tq(d_type) || expert_only(d_type)) && n_embd % qg == 0 && n_ff % qd == 0 &&
@@ -93,6 +103,9 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_type = d_type;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
+#if defined(STRATA_HAVE_FTQ)
+    if (gu_type == kFtqType && d_type == kFtqType) return L;
+#endif
     L.gu_row = iq_row_bytes(gu_type, n_embd);
     L.d_row = iq_row_bytes(d_type, n_ff);
     L.up_off = (size_t) n_ff * L.gu_row;

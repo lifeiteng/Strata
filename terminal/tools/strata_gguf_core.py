@@ -62,6 +62,7 @@ class GGMLQuantizationType(IntEnum):
     TQP5 = 147
     TQP6 = 148
     TQP7 = 149
+    FTQ = 202
 
 
 _Q = GGMLQuantizationType
@@ -110,6 +111,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     _Q.TQP5: (128, 42),
     _Q.TQP6: (128, 50),
     _Q.TQP7: (128, 58),
+    _Q.FTQ: (1, 1),
 }
 
 
@@ -147,6 +149,8 @@ class GGUFValueType(IntEnum):
 
 def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
     """the shape of the bytes of a tensor of `shape` stored as `quant_type`: only the last dimension changes, n -> n / elements * bytes"""
+    if quant_type == GGMLQuantizationType.FTQ:
+        raise ValueError("FTQ tensors use variable self-describing FTQ1 blob byte sizes")
     elems, nbytes = GGML_QUANT_SIZES[quant_type]
     if shape[-1] % elems != 0:
         raise ValueError(f"Quantized tensor row size ({shape[-1]}) is not a multiple of {quant_type.name} block size ({elems})")
@@ -155,6 +159,8 @@ def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantization
 
 def quant_shape_from_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
     """the inverse: a byte shape back to the tensor shape, n bytes -> n / bytes_per_block * elements_per_block"""
+    if quant_type == GGMLQuantizationType.FTQ:
+        raise ValueError("FTQ tensors use variable self-describing FTQ1 blob byte sizes")
     elems, nbytes = GGML_QUANT_SIZES[quant_type]
     if shape[-1] % nbytes != 0:
         raise ValueError(f"Quantized tensor bytes per row ({shape[-1]}) is not a multiple of {quant_type.name} type size ({nbytes})")

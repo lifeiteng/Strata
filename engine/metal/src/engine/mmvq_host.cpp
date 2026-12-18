@@ -13,6 +13,8 @@ namespace strata::kernels {
 namespace {
 constexpr int Q8K = 32;
 constexpr std::size_t kQ81Block = 4 + 32;   // half2 ds + int8 qs[32]
+constexpr int kFtqType = 202;
+
 void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0)
         throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
@@ -21,6 +23,9 @@ void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
 }  // namespace
 
 bool native_mmvq_supported(int ggml_type) noexcept {
+#if defined(STRATA_HAVE_FTQ)
+    if (ggml_type == kFtqType) return true;
+#endif
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
@@ -28,6 +33,13 @@ bool native_mmvq_supported(int ggml_type) noexcept {
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
+#if defined(STRATA_HAVE_FTQ)
+    if (ggml_type == kFtqType) {
+        if (n_in <= 0 || n_out <= 0)
+            throw std::invalid_argument("native MMVQ FTQ requires positive dimensions");
+        return 0;
+    }
+#endif
     int block_elems, block_bytes;
     switch (ggml_type) {
         case 2: block_elems = 32; block_bytes = 18; break;

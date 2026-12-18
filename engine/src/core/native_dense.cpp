@@ -4,10 +4,14 @@
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
 #include "strata/core/weights.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if defined(STRATA_HAVE_FTQ)
+#include "strata/kernels/ftq_bridge.hpp"
+#endif
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -112,6 +116,10 @@ bool hc_q8_inject_env() {
 bool hc_q8_name(const std::string& name) {
     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
     if (name.rfind("blk.", 0) != 0) return false;
+#if defined(STRATA_HAVE_FTQ)
+    const long layer_idx = std::strtol(name.c_str() + 4, nullptr, 10);
+    if (layer_idx < 0 || layer_idx >= strata::core::kCompiledGeometry.n_layers) return false;
+#endif
     static const char* suffixes[] = {".hc_attn_down.weight", ".hc_attn_up.weight", ".hc_attn_inject.weight",
                                      ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".hc_ffn_inject.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
@@ -181,6 +189,10 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
+#if defined(STRATA_HAVE_FTQ)
+    const long layer_idx = std::strtol(name.c_str() + 4, nullptr, 10);
+    if (layer_idx < 0 || layer_idx >= strata::core::kCompiledGeometry.n_layers) return false;
+#endif
     // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
     // fallback.
     if (name == "blk.1.ple_key.weight")
@@ -227,6 +239,8 @@ struct Pending {
     void* packed_ptr;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
+    bool is_ftq = false;
+    uint8_t ftq_hdr64[64]{};
 };
 }
 
@@ -306,7 +320,13 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     err = "native dense: incompatible matrix " + tensor.name;
                     return false;
                 }
-                const auto bytes = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
+                const uint64_t bytes =
+#if defined(STRATA_HAVE_FTQ)
+                    tensor.type == strata::kernels::kGgmlTypeFtq
+                        ? gguf.tensor_bytes(tensor)
+                        :
+#endif
+                    strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
                 total += price_matrix(bytes);
                 if (arena_on && arena_packed_copy(tensor, (int) ref.ne0, (int) ref.ne1))
                     total += price_matrix(bytes);
@@ -354,12 +374,16 @@ void NativeDense::release() {
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     for (const void* p : hc_soa_keys_) strata::kernels::fused_gr_hc_soa128_unregister(p);
+#if defined(STRATA_HAVE_FTQ_CUDA)
+    for (const void* p : ftq_keys_) strata::kernels::ftq_cuda_unregister_weight(p);
+#endif
     if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) cudaFree(p);
     scratch_ = nullptr;
     weights_.clear();
     packed_keys_.clear();
     hc_soa_keys_.clear();
+    ftq_keys_.clear();
     layer_bytes_.clear();
     bytes_ = 0;
     tensor_count_ = 0;
@@ -416,7 +440,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                        ref.quantized() && tensor.shape.size() == 2 &&
                                        ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX &&
                                        tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1) {
-                                const uint64_t mb = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
+                                const uint64_t mb =
+#if defined(STRATA_HAVE_FTQ)
+                                    tensor.type == strata::kernels::kGgmlTypeFtq
+                                        ? gguf.tensor_bytes(tensor)
+                                        :
+#endif
+                                    strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
                                 if (!arena.plan_add(mb)) { err = "native dense arena overflow"; return false; }
                                 if (arena_packed_copy(tensor, (int) ref.ne0, (int) ref.ne1)) {
                                     if (!arena.plan_add(mb)) { err = "native dense arena overflow"; return false; }
@@ -517,23 +547,44 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // an ignored tensor must not overlap the native matrix that follows it.
             const uint64_t payload = gguf.file_size() - gguf.data_start();
             for (const auto& tensor : gguf.tensors()) {
-                int block_elements = 0, block_bytes = 0;
-                uint64_t elements = 1;
-                if (tensor.shape.empty() || !strata::block_geometry(tensor.type, block_elements, block_bytes) ||
-                    tensor.shape[0] % (uint64_t) block_elements != 0) {
-                    err = "native dense: invalid block geometry " + tensor.name; return false;
-                }
-                for (uint64_t dimension : tensor.shape) {
-                    if (!dimension || elements > (std::numeric_limits<uint64_t>::max)() / dimension) {
-                        err = "native dense: invalid tensor extent " + tensor.name; return false;
+                uint64_t bytes = 0;
+#if defined(STRATA_HAVE_FTQ)
+                if (tensor.type == strata::kernels::kGgmlTypeFtq) {
+                    if (tensor.shape.empty()) {
+                        err = "native dense: invalid FTQ shape " + tensor.name; return false;
                     }
-                    elements *= dimension;
+                    uint64_t elements = 1;
+                    for (uint64_t dimension : tensor.shape) {
+                        if (!dimension || elements > (std::numeric_limits<uint64_t>::max)() / dimension) {
+                            err = "native dense: invalid tensor extent " + tensor.name; return false;
+                        }
+                        elements *= dimension;
+                    }
+                    bytes = gguf.tensor_bytes(tensor);
+                    if (bytes < 64) {
+                        err = "native dense: invalid FTQ payload " + tensor.name; return false;
+                    }
+                } else
+#endif
+                {
+                    int block_elements = 0, block_bytes = 0;
+                    uint64_t elements = 1;
+                    if (tensor.shape.empty() || !strata::block_geometry(tensor.type, block_elements, block_bytes) ||
+                        tensor.shape[0] % (uint64_t) block_elements != 0) {
+                        err = "native dense: invalid block geometry " + tensor.name; return false;
+                    }
+                    for (uint64_t dimension : tensor.shape) {
+                        if (!dimension || elements > (std::numeric_limits<uint64_t>::max)() / dimension) {
+                            err = "native dense: invalid tensor extent " + tensor.name; return false;
+                        }
+                        elements *= dimension;
+                    }
+                    const uint64_t blocks = elements / (uint64_t) block_elements;
+                    if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) block_bytes) {
+                        err = "native dense: tensor byte count overflow " + tensor.name; return false;
+                    }
+                    bytes = blocks * (uint64_t) block_bytes;
                 }
-                const uint64_t blocks = elements / (uint64_t) block_elements;
-                if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) block_bytes) {
-                    err = "native dense: tensor byte count overflow " + tensor.name; return false;
-                }
-                const uint64_t bytes = blocks * (uint64_t) block_bytes;
                 if (tensor.offset > payload || bytes > payload - tensor.offset) {
                     err = "native dense: truncated payload " + tensor.name; return false;
                 }
@@ -584,8 +635,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = strata::kernels::native_mmvq_weight_bytes(
-                    tensor.type, (int) ref.ne0, (int) ref.ne1);
+                const uint64_t bytes =
+#if defined(STRATA_HAVE_FTQ)
+                    tensor.type == strata::kernels::kGgmlTypeFtq
+                        ? gguf.tensor_bytes(tensor)
+                        :
+#endif
+                    strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
                 const bool do_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
                                         strata::kernels::native_q8_0_inplace_enabled() &&
                                         strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
@@ -637,7 +693,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed_ptr) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr, std::move(packed), do_inplace});
+                Pending item{&ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr, std::move(packed), do_inplace};
+#if defined(STRATA_HAVE_FTQ)
+                if (tensor.type == strata::kernels::kGgmlTypeFtq) {
+                    item.is_ftq = true;
+                    std::memcpy(item.ftq_hdr64, gguf.tensor_data(tensor), 64);
+                }
+#endif
+                pending.push_back(std::move(item));
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -766,7 +829,20 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
-        if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }        // All checks and allocations finish before publishing any reference.
+        if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }
+#if defined(STRATA_HAVE_FTQ_CUDA)
+        // Bind all FTQ weights before publishing any mutable reference.
+        std::vector<const void*> new_ftq_keys;
+        for (const auto& item : pending) {
+            if (!item.is_ftq) continue;
+            if (!strata::kernels::ftq_cuda_register_weight(item.data_ptr, item.ftq_hdr64, item.bytes, err)) {
+                for (const void* p : new_ftq_keys) strata::kernels::ftq_cuda_unregister_weight(p);
+                return false;
+            }
+            new_ftq_keys.push_back(item.data_ptr);
+        }
+#endif
+        // All checks, registrations, and allocations finish before publishing any reference.
         if (arena_own) {
             weights_.push_back(arena_own.release());
             allocated = dense_arena_granule_bytes(arena.cap);
@@ -776,6 +852,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t packed_bytes = 0, inplace_bytes = 0;
         size_t packed_count = 0, inplace_count = 0;
         for (auto& item : pending) {
+#if defined(STRATA_HAVE_FTQ_CUDA)
+            if (item.is_ftq) ftq_keys_.push_back(item.data_ptr);
+#endif
             item.ref->native_data = item.data_ptr;
             item.ref->native_type = item.type;
             item.ref->native_bytes = item.bytes;

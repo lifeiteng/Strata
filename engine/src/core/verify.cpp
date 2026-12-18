@@ -47,6 +47,9 @@
 #else
 #include "strata/kernels/iq_kernels.hpp"
 #endif
+#if defined(STRATA_HAVE_FTQ_CUDA)
+#include "strata/kernels/ftq_bridge.hpp"
+#endif
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -1469,6 +1472,30 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any = had_gu_any || lay.fmt[l].had_gu;
 #endif
     }
+#if defined(STRATA_HAVE_FTQ_CUDA)
+    {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        bool ftq_init_done = false;
+        for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) {
+            const auto& f = lay.fmt[l];
+            if (f.gu_type != strata::kernels::kGgmlTypeFtq && f.d_type != strata::kernels::kGgmlTypeFtq) continue;
+            if (!ftq_init_done) {
+                if (!strata::kernels::ftq_cuda_init_device(device_, err)) return false;
+                ftq_init_done = true;
+            }
+            const auto fm = strata::kernels::ftq_get_layer_meta((int) l);
+            if (!fm.valid) {
+                err = "verify: missing FTQ layer metadata for layer " + std::to_string(l);
+                return false;
+            }
+            if (!strata::kernels::ftq_cuda_ensure_grouped_workspace(
+                    device_, (int64_t) (T * K), (int64_t) (T * K), (int64_t) T,
+                    fm.gu_hdr64, fm.d_hdr64, err)) {
+                return false;
+            }
+        }
+    }
+#endif
     // ---- the device arena: the same sequence counted, then carved
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
@@ -3816,6 +3843,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_HAVE_Q4S)
                 lay_sh9.fmt[(size_t) l].gu_type != strata::core::kNativeTypeQ4s &&
 #endif
+#if defined(STRATA_HAVE_FTQ_CUDA)
+                lay_sh9.fmt[(size_t) l].gu_type != strata::kernels::kGgmlTypeFtq &&
+#endif
                 lay_sh9.fmt[(size_t) l].n_embd == 2048 && lay_sh9.fmt[(size_t) l].n_ff == 512 &&
                 !lay_sh9.fmt[(size_t) l].had_gu && !lay_sh9.fmt[(size_t) l].had_d &&
 #ifdef STRATA_WITH_LOOP
@@ -4140,6 +4170,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // native_quantize_q8_1 write the same bytes)
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
 #endif
+#if defined(STRATA_HAVE_FTQ_CUDA)
+            const bool is_ftq_layer =
+                strata::kernels::cpu::expert_layout().native &&
+                (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+                (strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::kernels::kGgmlTypeFtq ||
+                 strata::kernels::cpu::expert_layout().fmt[(size_t) l].d_type == strata::kernels::kGgmlTypeFtq);
+            if (is_ftq_layer) qdedup = false;
+#endif
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             // Wide-64 (T>=9) zero-copy Q8_1 reuse: when gr_read_group(1) already wrote nat_xq_ on cs before ev_fork_
             // and this layer has no Hadamard rotation (f.had_gu == false), nat_xq_ is read-only for the entire layer
@@ -4200,6 +4238,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // STRATA_QFUSE / STRATA_VERIFY_QDEDUP may already have written is of the unrotated input, so a folded layer
             // always rewrites it from the rotated rows (same stream, after the shared expert has read it).
             const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
+#if defined(STRATA_HAVE_FTQ_CUDA)
+            if (f.gu_type == strata::kernels::kGgmlTypeFtq && f.d_type == strata::kernels::kGgmlTypeFtq) {
+                // ftq_cuda_moe_grouped_expert consumes raw FP32 mixed_ rows directly.
+            } else
+#endif
 #if defined(STRATA_HAVE_Q4S)
             if (f.gu_type == strata::core::kNativeTypeQ4s && f.d_type == strata::core::kNativeTypeQ4s) {
                 strata::kernels::q4s_fwht128(xm, nat_xr_ + (size_t) tb * N, n, (int) N, cs);
@@ -4263,6 +4306,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
                            bool vram) {
             if (lay.native) {
+#if defined(STRATA_HAVE_FTQ_CUDA)
+                const auto& f_ftq = lay.fmt[(size_t) l];
+                if (f_ftq.gu_type == strata::kernels::kGgmlTypeFtq && f_ftq.d_type == strata::kernels::kGgmlTypeFtq) {
+                    const auto fm = strata::kernels::ftq_get_layer_meta((int) l);
+                    if (!fm.valid || !strata::kernels::ftq_cuda_moe_grouped_expert(
+                            fm.gu_hdr64, fm.d_hdr64, fm.up_off, fm.down_off,
+                            gp, gs, gn, p_dst, p_tok, cap, cap, (int64_t) n,
+                            f_ftq.n_embd, f_ftq.n_ff, mixed_ + (size_t) tb * N, dst_buf, cs, gy)) {
+                        std::fprintf(stderr, "verify: ftq_cuda_moe_grouped_expert failed at layer %lld\n", (long long) l);
+                        std::abort();
+                    }
+                    return;
+                }
+#endif
 #if defined(STRATA_HAVE_Q4S)
                 const auto& f = lay.fmt[(size_t) l];
                 if (f.gu_type == strata::core::kNativeTypeQ4s && f.d_type == strata::core::kNativeTypeQ4s) {

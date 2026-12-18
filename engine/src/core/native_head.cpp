@@ -5,6 +5,9 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if defined(STRATA_HAVE_FTQ)
+#include "strata/kernels/ftq_bridge.hpp"
+#endif
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
 #include "strata/platform/memory.hpp"
@@ -95,6 +98,9 @@ void NativeHead::unload() {
         if (nf1_) cudaFree(nf1_);
         if (weights_) strata::kernels::native_q6_k_unpack(weights_);
         if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
+#if defined(STRATA_HAVE_FTQ_CUDA)
+        if (weights_ && type_ == strata::kernels::kGgmlTypeFtq) strata::kernels::ftq_cuda_unregister_weight(weights_);
+#endif
         if (scratch_) cudaFree(scratch_);
         if (host_) cudaFreeHost(host_);   // the mapped-host fallback (weights_ is its device alias)
         else if (weights_) cudaFree(weights_);
@@ -102,6 +108,9 @@ void NativeHead::unload() {
     } else {
         if (weights_) strata::kernels::native_q6_k_unpack(weights_);
         if (weights_) strata::kernels::native_q8_0_sm60_release(weights_);
+#if defined(STRATA_HAVE_FTQ_CUDA)
+        if (weights_ && type_ == strata::kernels::kGgmlTypeFtq) strata::kernels::ftq_cuda_unregister_weight(weights_);
+#endif
         if (scratch_) cudaFree(scratch_);
         if (host_) cudaFreeHost(host_);
         else if (weights_) cudaFree(weights_);
@@ -143,7 +152,17 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const uint64_t bytes =
+#if defined(STRATA_HAVE_FTQ)
+            tensor->type == strata::kernels::kGgmlTypeFtq
+                ? gguf.tensor_bytes(*tensor)
+                :
+#endif
+            strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        if (tensor->type == 202 && bytes < 64) {
+            err = "native head: invalid FTQ output.weight payload";
+            return false;
+        }
         const uint64_t payload = gguf.file_size() - gguf.data_start();
         if (tensor->offset > payload || bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
@@ -159,6 +178,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         const char* sp = std::getenv("STRATA_PEER_HEAD_SPLIT");
         const char* np = std::getenv("STRATA_PEER_NO_P2P");
         if (sp != nullptr && std::atoi(sp) != 0 && peer_device >= 0 && peer_device != dev0 && dev0 >= 0 && !ask_host &&
+            tensor->type != 202 &&
             !strata::kernels::native_q6_k_packed_enabled() && !(tensor->type == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60"))) &&
             n_out >= 2 && !(np != nullptr && std::atoi(np) != 0)) {
             int p01 = 0, p10 = 0;
@@ -286,6 +306,14 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
+#if defined(STRATA_HAVE_FTQ_CUDA)
+        if (type_ == strata::kernels::kGgmlTypeFtq) {
+            if (!strata::kernels::ftq_cuda_register_weight(weights_, gguf.tensor_data(*tensor), bytes_, err)) {
+                unload();
+                return false;
+            }
+        }
+#endif
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
@@ -327,7 +355,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
-    if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")))) return false;   // (repacked/split stays in VRAM)
+    if (is_split() || weights_ == nullptr || host_ != nullptr || type_ == 202 || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")))) return false;   // (repacked/split stays in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
@@ -376,6 +404,14 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
             ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "native head wait ev_done");
             return true;
         }
+#if defined(STRATA_HAVE_FTQ_CUDA)
+        if (type_ == strata::kernels::kGgmlTypeFtq) {
+            if (!strata::kernels::ftq_cuda_gemm_f32_direct(weights_, mixed, logits, n_in_, n_out_, 1, stream)) {
+                err = "native head launch: FTQ GEMV failed";
+                return false;
+            }
+        } else
+#endif
         if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
@@ -541,6 +577,9 @@ void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
+#if defined(STRATA_HAVE_FTQ_CUDA)
+    if (dev_ && type_ == strata::kernels::kGgmlTypeFtq) strata::kernels::ftq_cuda_unregister_weight(dev_);
+#endif
     if (host_) cudaFreeHost(host_);
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
@@ -561,10 +600,23 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                   "dequantizer";
             return false;
         }
-        row_ = strata::kernels::iq_row_bytes((int) t->type, n_embd);
-        bytes_ = (uint64_t) row_ * (uint64_t) n_vocab;
+#if defined(STRATA_HAVE_FTQ)
+        if (t->type == strata::kernels::kGgmlTypeFtq) {
+            row_ = 0;
+            bytes_ = gguf.tensor_bytes(*t);
+            if (bytes_ < 64) {
+                err = "native embedding: invalid FTQ blob size";
+                bytes_ = 0;
+                return false;
+            }
+        } else
+#endif
+        {
+            row_ = strata::kernels::iq_row_bytes((int) t->type, n_embd);
+            bytes_ = (uint64_t) row_ * (uint64_t) n_vocab;
+        }
         // the table is copied out of the mapping below: a truncated shard must be an error, not a read past EOF
-        if (!model.in_bounds(*t, at) || strata::tensor_payload_bytes(*t) != bytes_) {
+        if (!model.in_bounds(*t, at) || (t->type != 202 && strata::tensor_payload_bytes(*t) != bytes_)) {
             err = "native embedding: token_embd.weight's payload is truncated or not " + std::to_string(bytes_) +
                   " B (" + gguf.path() + ")";
             bytes_ = 0;
@@ -590,6 +642,17 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
                     type_ = (int) t->type;
                     n_embd_ = n_embd;
                     n_vocab_ = n_vocab;
+#if defined(STRATA_HAVE_FTQ_CUDA)
+                    if (type_ == strata::kernels::kGgmlTypeFtq) {
+                        if (!strata::kernels::ftq_cuda_register_weight(dev_, gguf.tensor_data(*t), bytes_, err)) {
+                            cudaFree(d);
+                            dev_ = nullptr;
+                            bytes_ = 0;
+                            type_ = -1;
+                            return false;
+                        }
+                    }
+#endif
                     return true;
                 }
                 (void) cudaFree(d);
@@ -651,6 +714,18 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         type_ = (int) t->type;
         n_embd_ = n_embd;
         n_vocab_ = n_vocab;
+#if defined(STRATA_HAVE_FTQ_CUDA)
+        if (type_ == strata::kernels::kGgmlTypeFtq) {
+            if (!strata::kernels::ftq_cuda_register_weight(dev_, gguf.tensor_data(*t), bytes_, err)) {
+                if (host_) { cudaFreeHost(host_); host_ = nullptr; }
+                else if (dev_) { cudaFree(const_cast<void*>(dev_)); }
+                dev_ = nullptr;
+                bytes_ = 0;
+                type_ = -1;
+                return false;
+            }
+        }
+#endif
         return true;
     } catch (const std::exception& e) {
         err = std::string("native embedding: ") + e.what();
@@ -659,10 +734,28 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
+#if defined(STRATA_HAVE_FTQ_CUDA)
+    if (type_ == strata::kernels::kGgmlTypeFtq) {
+        if (!strata::kernels::ftq_cuda_embed_rows(dev_, tokens, n_tok, n_embd_, out, stream)) {
+            std::fprintf(stderr, "strata: ftq_cuda_embed_rows failed\n");
+            std::abort();
+        }
+        return;
+    }
+#endif
     strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
+#if defined(STRATA_HAVE_FTQ_CUDA)
+    if (type_ == strata::kernels::kGgmlTypeFtq) {
+        if (!strata::kernels::ftq_cuda_embed_one(dev_, token, n_embd_, out, stream)) {
+            std::fprintf(stderr, "strata: ftq_cuda_embed_one failed\n");
+            std::abort();
+        }
+        return;
+    }
+#endif
     strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
 }
 
